@@ -62,13 +62,6 @@
 //! change to the ingestion pipeline (`crate::ingest`) — this module *defines* the
 //! catalog and its resolution seam and consumes the tested [`SectionIndex`].
 
-// The module is the transitional catalog seam: its items are exercised by the
-// tests below and by `crate::coverage`'s record-level inspections, but are not
-// yet reachable from `main`/`lib`'s public API, which the `get_command_guidance`
-// / catalog-resource handlers land (`[048]+`). Until then the module is
-// `#[allow(dead_code)]`-covered, mirroring `crate::reads` and `crate::search`.
-#![allow(dead_code)]
-
 use std::fmt;
 
 use crate::model::{
@@ -493,6 +486,7 @@ impl CommandCatalog {
     /// catalog carrying a dangling reference is refused *here*, before it is
     /// published or served — never surfaced to a client as a JSON-RPC `-32603`
     /// from `get_command_guidance`.
+    #[cfg(test)]
     pub fn validate_citations(&self, manifest: &SnapshotManifest) -> Result<(), LookupError> {
         // The self-contained contract builds the index per call; a long-running
         // server validates once, at activation, through `validate_citations_indexed`
@@ -521,11 +515,13 @@ impl CommandCatalog {
     }
 
     /// Whether the catalog has no entries.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// The number of entries in the catalog.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -602,6 +598,7 @@ impl CommandCatalog {
     /// resolution reuses the tested in-memory [`SectionIndex`] (the same seam
     /// `crate::reads::get_section` resolves through), so "resolves" means "the
     /// snapshot carries a section with that exact id".
+    #[cfg(test)]
     pub fn resolve(
         &self,
         manifest: &SnapshotManifest,
@@ -669,6 +666,7 @@ impl ResolvedCommand {
     /// The first upstream section the entry cites — its canonical documentation
     /// section. A resolved setup/inspection entry always cites at least one
     /// section (the one documenting the command), so this is total.
+    #[cfg(test)]
     pub fn primary_section(&self) -> &Section {
         &self.sections[0]
     }
@@ -2574,11 +2572,6 @@ impl CommandGuidance {
             _ => None,
         })
     }
-
-    /// Whether more section reads follow that this page did not return.
-    pub fn has_more(&self) -> bool {
-        self.page.truncated
-    }
 }
 
 /// Serve the bounded, source-backed guidance for an exact command `key`.
@@ -2670,6 +2663,7 @@ pub fn command_guidance_indexed(
     })
 }
 
+#[cfg(test)]
 pub fn command_guidance(
     catalog: &CommandCatalog,
     manifest: &SnapshotManifest,
@@ -2722,6 +2716,7 @@ pub struct CommandInventory {
 impl CommandInventory {
     /// The complete serialized size of this page in bytes — the measurement AC1
     /// enforces: every page this seam produces is `<=` [`MAX_RESPONSE_BYTES`].
+    #[cfg(test)]
     pub fn serialized_bytes(&self) -> usize {
         inventory_page_bytes(
             self.snapshot_id.as_str(),
@@ -2729,11 +2724,6 @@ impl CommandInventory {
             self.truncated,
             self.next_cursor.as_deref(),
         )
-    }
-
-    /// Whether more keys follow that this page did not return.
-    pub fn has_more(&self) -> bool {
-        self.truncated
     }
 }
 

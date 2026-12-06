@@ -27,11 +27,6 @@
 //! `discover_inventory` runs over loopback navigation, so the whole stage is
 //! exercisable offline.
 
-// Transitional: these functions are the `[017]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use crate::ingest::fetch::Fetched;
 use crate::ingest::section::{SplitConfig, SplitError, split_article};
 use crate::model::{SchemaError, Section, SourceId};

@@ -39,15 +39,11 @@
 //!
 //! ## Scope
 //!
-//! These APIs are the *model layer* the later M2 tasks consume: `list_sources`
-//! and `get_section` freshness surfacing (`[048]`-`[059]`), and the sync pipeline's
-//! stalence bookkeeping. Nothing here touches ingestion, network, or command
-//! execution. The public items are reachable from the tests in this module and
-//! from the consumers above; the module-scoped `allow` mirrors the precedent in
-//! [`crate::model`] and will be lifted incrementally as those consumers land.
-#![allow(dead_code)]
+//! Nothing here touches ingestion, network, or command execution.
 
-use crate::model::{Channel, CorpusHash, Release, Source, Timestamp};
+#[cfg(test)]
+use crate::model::{Channel, CorpusHash, Release};
+use crate::model::{Source, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -338,6 +334,7 @@ impl Source {
 /// NOT a Rust compiler version and NOT proof of an upstream publication date.
 /// Keeping it a distinct value (never conflated with any timestamp) is what lets
 /// freshness move while identity is held.
+#[cfg(test)]
 pub fn content_identity(source: &Source) -> &CorpusHash {
     &source.content_hash
 }
@@ -353,6 +350,7 @@ pub fn content_identity(source: &Source) -> &CorpusHash {
 /// where supported by evidence; a commit-pinned rustfmt document is not
 /// automatically documentation for an installed stable release."
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg(test)]
 pub enum ToolchainCompat {
     /// The release is identifiable stable documentation for a specific toolchain
     /// version — a `Stable` channel *with* a `documentation_release`.
@@ -387,6 +385,7 @@ pub enum ToolchainCompat {
 /// with no identified `documentation_release` yields [`ToolchainCompat::CommitPinned`]
 /// on *any* channel (even `Stable`): a commit pin is upstream source provenance,
 /// not a claim that an installed stable toolchain matches it.
+#[cfg(test)]
 pub fn classify_compatibility(release: &Release) -> ToolchainCompat {
     match release.channel {
         Channel::Stable => {

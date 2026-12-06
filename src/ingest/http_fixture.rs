@@ -1,5 +1,3 @@
-#![allow(dead_code)] // transitional: reachable once the sync pipeline uses these fixtures
-
 //! A minimal, offline loopback HTTP/1.1 fixture server plus a concurrency meter
 //! for the fetcher's acceptance tests.
 //!
@@ -95,25 +93,6 @@ pub(super) struct Captured {
     pub requests: Vec<(Option<String>, String)>,
 }
 
-/// Shared per-path request counters that let a single route fail a bounded number
-/// of times (see [`Behavior::FlakyThenOk`] / [`Behavior::RateLimitedThenOk`]).
-#[derive(Default)]
-struct Counters(Mutex<Vec<(String, u32)>>);
-
-impl Counters {
-    /// Read-and-increment the counter for `path` (creating it at `0`).
-    fn next(&self, path: &str) -> u32 {
-        let mut map = self.0.lock().expect("counter lock is poison-free");
-        if let Some(slot) = map.iter_mut().find(|(p, _)| p == path) {
-            let n = slot.1;
-            slot.1 = n + 1;
-            return n;
-        }
-        map.push((path.to_string(), 0));
-        0
-    }
-}
-
 /// Shared request state for one running server: the request log and the per-path
 /// failure counters.
 #[derive(Default)]
@@ -166,7 +145,6 @@ impl FixtureServer {
     }
 
     /// Start a server, metering the concurrent-connection high water.
-    #[allow(dead_code)] // used by the bounded-concurrency test
     pub(super) fn new(routes: Vec<(String, Behavior)>, meter: Arc<AtomicUsize>) -> FixtureServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fixture");
         // Ephemeral port; capture it before moving the listener into the loop.

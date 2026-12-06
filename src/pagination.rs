@@ -9,10 +9,8 @@
 //! It is the seam `plan.md` §6 ("Retrieval and response rules") and §11
 //! ("All tool responses respect the complete serialized size cap and make
 //! continuation explicit") require, shared by `search_docs`, `get_api_checklist`,
-//! and the section-continuation path (`get_section`), and anticipated by the
-//! command catalog ([039]+). The MCP handlers that call it land in M4
-//! ([048]+); until then the module is transitional (see the `#![allow(dead_code)]`
-//! note), mirroring `crate::search` and `crate::reads`.
+//! and the section-continuation path (`get_section`), and by the command
+//! catalog ([039]+) through the M4 MCP handlers ([048]+) that consume it.
 //!
 //! ## Two acceptance criteria (`plan.md` §11, issue [#37])
 //!
@@ -43,8 +41,6 @@
 //! command catalog ([039]+), the MCP tool/resource wiring ([048]+), and any
 //! change to the [033]-[036] ranking, boosts, source filters, or reads — the
 //! pagination layer *consumes* those seams and does not reshape them.
-
-#![allow(dead_code)] // transitional: unwired until the [048]+ handlers
 
 use std::fmt;
 
@@ -156,6 +152,7 @@ impl FilterKey {
     /// de-duplicated, and an empty iterable yields [`all`](FilterKey::all) (an
     /// empty restriction is "no sources named", i.e. every source), so the key a
     /// search binds always agrees with the filter it restricts to.
+    #[cfg(test)]
     pub fn sources(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let mut set: std::collections::BTreeSet<_> = std::collections::BTreeSet::new();
         for id in ids {
@@ -179,11 +176,6 @@ impl FilterKey {
     /// The key binding a section-continuation cursor to the section it continues.
     pub fn section(section_id: &SectionId) -> Self {
         Self(format!("section:{}", section_id.as_str()))
-    }
-
-    /// Whether this is the "no restriction" key.
-    pub fn is_all(&self) -> bool {
-        self.0 == "all"
     }
 
     /// Borrow the canonical key string.
@@ -446,6 +438,7 @@ impl Cursor {
     }
 
     /// The operation this cursor binds.
+    #[cfg(test)]
     pub fn operation(&self) -> Operation {
         self.binding.op
     }
@@ -524,16 +517,6 @@ impl Item {
                 })
                 .expect("a projected SectionRead always serializes")
             }
-        }
-    }
-
-    /// The section body for an [`Item::Section`] — the only item that may need
-    /// clipping at the body level (see [`clip_body`]); `None` for the never-clipped
-    /// [`Item::Hit`] / [`Item::Checklist`].
-    pub fn body(&self) -> Option<&str> {
-        match self {
-            Item::Section(s) => Some(s.section.body.as_str()),
-            _ => None,
         }
     }
 }
@@ -622,6 +605,7 @@ pub struct ResponsePage {
 impl ResponsePage {
     /// The **complete serialized size** of this page in bytes — the measurement
     /// AC1 enforces: every page this module produces is `<= MAX_RESPONSE_BYTES`.
+    #[cfg(test)]
     pub fn serialized_bytes(&self) -> usize {
         serialized_page_bytes(
             self.operation,

@@ -19,8 +19,6 @@
 //! ([`crate::ingest::books::build_inventory`]). Conflating the two was the bug
 //! that aborted the sync on a `CONTRIBUTING.md` link (#146).
 
-#![allow(dead_code)] // transitional: first consumer is the [014] section-splitting stage
-
 use crate::ingest::resolve::{Citation, resolve_citation};
 use reqwest::Url;
 use scraper::{ElementRef, Html, Node, Selector};
@@ -37,7 +35,6 @@ use scraper::{ElementRef, Html, Node, Selector};
 /// `canonical_url` is the page's canonical URL.
 ///
 /// Compatible with the `Section` fields the `[014]` splitting stage needs.
-#[allow(dead_code)] // first consumer is the [014] section-splitting stage
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArticleExtraction {
     /// The converted Markdown body.
@@ -59,7 +56,6 @@ pub struct ArticleExtraction {
 /// preserves safe `http`/`https` citations and drops dangerous schemes *without
 /// fetching*, so a link can never be an extraction failure. The only remaining
 /// failure is an article that yields no content after chrome stripping.
-#[allow(dead_code)] // first consumer is the [014] section-splitting stage
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtractionError {
     /// No article content remained after stripping chrome.

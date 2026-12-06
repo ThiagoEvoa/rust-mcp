@@ -30,11 +30,6 @@
 //! `discover_inventory` runs over loopback navigation, so the whole stage is
 //! exercisable offline.
 
-// Transitional: these functions are the `[018]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use crate::ingest::fetch::Fetched;
 use crate::ingest::section::{SplitConfig, SplitError, split_article};
 use crate::model::{CommandKey, SchemaError, Section, SourceId};
@@ -47,10 +42,6 @@ pub const SOURCE: &str = "cargo";
 /// The document title shared by every Cargo Book page, used when a page's own
 /// heading cannot supply one.
 pub const DOC_TITLE: &str = "The Cargo Book";
-
-/// The Cargo Book's entry point. The caller discovers the chapter inventory from
-/// this entry; the extractor never hard-codes a chapter list.
-pub const BOOK_URL: &str = "https://doc.rust-lang.org/cargo/";
 
 /// A typed, non-panicking failure from ingesting a Cargo page.
 ///

@@ -46,8 +46,6 @@
 //! `data/bundled/snapshot.json`) is opt-in and env-gated; it never runs on the
 //! default, hermetic build or test.
 
-#![allow(dead_code)] // transitional: the seed builder is wired by `crate::bundled`
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::api_guidelines::{

@@ -59,14 +59,6 @@
 //! contract or the `c128-` content-hash algorithm; it *recomputes* the existing
 //! hash and compares.
 
-// Like `crate::model` and `crate::registry`, this foundational module's public
-// items are not yet reached from within the crate: the publication path
-// (`[029]`-`[030]`) and the MCP surface (`[048]`-`[059]`) are the consumers.
-// The allow is lifted incrementally as they wire in; it is scoped to this
-// module only, so a later unwired item re-appears in a dead-code check the
-// moment it is written.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;

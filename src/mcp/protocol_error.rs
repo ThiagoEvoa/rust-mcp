@@ -28,12 +28,6 @@
 //! from a `Debug`/`Display` of an error chain that could carry a path or a
 //! backtrace. The `data` payload carries only **discoverable alternatives**
 //! (e.g. the supported command keys) so the client can self-correct.
-//
-// Transitional: the mapping below is consumed by the [049]+ handler dispatch,
-// which turns retrieval errors into `ErrorData` on the wire. Nothing reaches
-// it yet, so `dead_code` is silenced for this module only, mirroring the
-// precedent in `runtime` / `ingest/*`.
-#![allow(dead_code)]
 
 use rmcp::model::{ErrorCode, ErrorData, ProtocolVersion};
 
@@ -47,8 +41,8 @@ use crate::search::SearchError;
 
 /// The protocol/tool error class an internal failure maps to.
 ///
-/// This is the *logical* class; the concrete JSON-RPC code is chosen by
-/// [`ErrorClass::code_for`] given the negotiated protocol version.
+/// This is the *logical* class; the concrete JSON-RPC code is chosen given the
+/// negotiated protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorClass {
     /// Bad caller input → `INVALID_PARAMS`.
@@ -69,21 +63,6 @@ impl ErrorClass {
             Self::Internal => ErrorCode::INTERNAL_ERROR,
         }
     }
-
-    /// The JSON-RPC code for this class given the negotiated protocol version.
-    ///
-    /// Applies the `2026-07-28` upgrade: a `ResourceNotFound` becomes
-    /// `INVALID_PARAMS` when the peer is on `2026-07-28` or newer; other
-    /// classes are unaffected.
-    pub fn code_for(self, version: Option<&ProtocolVersion>) -> ErrorCode {
-        if self == Self::ResourceNotFound
-            && version.is_some_and(|v| *v >= ProtocolVersion::V_2026_07_28)
-        {
-            ErrorCode::INVALID_PARAMS
-        } else {
-            self.base_code()
-        }
-    }
 }
 
 /// Apply the version-aware upgrade to a [`ErrorData`] that already carries a
@@ -100,11 +79,6 @@ pub fn version_aware(mut err: ErrorData, version: Option<&ProtocolVersion>) -> E
         err.code = ErrorCode::INVALID_PARAMS;
     }
     err
-}
-
-/// Whether `version` is on or after `2026-07-28` (the error-code change).
-pub fn is_post_2026_07_28(version: &ProtocolVersion) -> bool {
-    *version >= ProtocolVersion::V_2026_07_28
 }
 
 /// Map an internal retrieval error to a version-aware [`ErrorData`].

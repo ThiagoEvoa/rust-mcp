@@ -48,11 +48,6 @@
 //! No network in these tests: the Markdown bodies are inline fixtures, so the
 //! whole stage is exercisable offline.
 
-// Transitional: these functions are the `[022]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use crate::ingest::fetch::Fetched;
 use crate::ingest::html::{ArticleSection, ExtractionError};
 use crate::ingest::section::{SplitConfig, SplitError, sections_from_article_sections};
@@ -86,11 +81,6 @@ pub const DOC_TITLE: &str = "rustfmt reference";
 // reproducible and never fetches a moving upstream head. The discovery selects
 // exactly these two files at that revision and nothing else: no navigation page,
 // no link extraction, and no broadening of the network boundary.
-//
-// `#[allow(dead_code)]` on the items below is inherited from the module's
-// `#![allow(dead_code)]` (they are the `[022]` ingestion API, first wired by the
-// sync pipeline's rustfmt branch); the pipeline consumes [`approved_documents`]
-// and its tests exercise it directly.
 
 /// The approved upstream commit that pins the rustfmt Markdown sources.
 ///

@@ -50,16 +50,6 @@
 //! ([`RankTarget`]) — *first* for a canonical exact-match case, *top five*
 //! otherwise (`plan.md` §11: "first place for every exact … case"; the labeled
 //! section "in the top five" for the rest).
-//!
-//! ## Transitional status
-//!
-//! Until a consumer wires the corpus in, it is `#[allow(dead_code)]`-covered,
-//! mirroring the milestone pattern of [`crate::commands`] and
-//! [`crate::reads`]; the `#[cfg(test)]` module below exercises it fully so the
-//! coverage and independence invariants are proven today.
-
-#![allow(dead_code)] // transitional: unwired until the [035]+ ranking / M5 harness
-
 use crate::registry::SourceCollection;
 
 // ---------------------------------------------------------------------------
@@ -101,6 +91,7 @@ impl EvalKind {
     /// Whether this category is a *command/workflow* query — a canonical command
     /// name or a natural-language workflow question. These are the cases that
     /// count toward the "at least twelve command/workflow queries" total (AC1).
+    #[cfg(test)]
     pub fn is_command_workflow(self) -> bool {
         matches!(self, EvalKind::Command | EvalKind::Workflow)
     }
@@ -125,6 +116,7 @@ pub enum RankTarget {
 impl RankTarget {
     /// The bar this target corresponds to, as a maximum allowed rank position
     /// (`1` = first place; `5` = within the top five).
+    #[cfg(test)]
     pub fn max_rank(&self) -> usize {
         match self {
             RankTarget::First => 1,
@@ -159,8 +151,20 @@ pub struct EvalCase {
     /// The realistic agent query string.
     pub query: &'static str,
     /// The genuine section label(s) the query should retrieve.
+    ///
+    /// Constructed by the production [`CORPUS`] (consumed by [`crate::acceptance`])
+    /// but read only by the `#[cfg(test)]` eval harness, so the lib build has no
+    /// reader. Kept with a narrow allow rather than `#[cfg(test)]`, which would
+    /// break the production `CORPUS` that constructs it.
+    #[allow(dead_code)]
     pub expected_labels: &'static [&'static str],
     /// The ranking bar the query's labeled section must meet.
+    ///
+    /// Constructed by the production [`CORPUS`] but read only by the
+    /// `#[cfg(test)]` eval harness, so the lib build has no reader. Kept with a
+    /// narrow allow rather than `#[cfg(test)]`, which would break the production
+    /// `CORPUS` that constructs it.
+    #[allow(dead_code)]
     pub rank_target: RankTarget,
 }
 
@@ -556,11 +560,13 @@ pub const CORPUS: &[EvalCase] = &[
 // ---------------------------------------------------------------------------
 
 /// The number of corpus cases that primarily target `source`.
+#[cfg(test)]
 pub fn count_for_source(source: SourceCollection) -> usize {
     CORPUS.iter().filter(|c| c.source == source).count()
 }
 
 /// The distinct sources the corpus covers, in registry order.
+#[cfg(test)]
 pub fn distinct_sources() -> Vec<SourceCollection> {
     let mut out = Vec::new();
     for source in SourceCollection::ALL {
@@ -573,6 +579,7 @@ pub fn distinct_sources() -> Vec<SourceCollection> {
 
 /// The number of command/workflow queries (canonical command names plus natural
 /// language workflow questions) — the AC1 "at least twelve" total.
+#[cfg(test)]
 pub fn command_workflow_count() -> usize {
     CORPUS
         .iter()
@@ -582,6 +589,7 @@ pub fn command_workflow_count() -> usize {
 
 /// The number of canonical exact-match cases (guideline codes, command names,
 /// lint ids).
+#[cfg(test)]
 pub fn canonical_count() -> usize {
     CORPUS.iter().filter(|c| c.kind.is_canonical()).count()
 }
@@ -603,6 +611,7 @@ pub fn canonical_count() -> usize {
 /// `/`. The two are therefore disjoint, which is what makes the corpus
 /// independent of the ranking's alias/normalized forms (see the module
 /// documentation and [`super::tests::corpus_is_independent_of_ranking_aliases`]).
+#[cfg(test)]
 fn is_genuine_section_label(label: &str) -> bool {
     if label.is_empty() || !label.contains('/') {
         return false;

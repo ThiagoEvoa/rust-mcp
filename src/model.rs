@@ -38,15 +38,6 @@
 //! to reject shell operators so a later catalog can never interpolate input into
 //! a process.
 
-// This module is the schema *foundation* for M2: it defines the record types
-// and their serialization contract that every later M2 task (provenance [008],
-// the source registry [009], corpus loading [029]-[030], the command catalog
-// [039]-[044], and the MCP surface [048]-[059]) consumes. Until those consumers
-// land, the public items are intentionally un-reached from within this crate,
-// which would trip `dead_code`. The allow is lifted incrementally as consumers
-// are wired in; it is scoped to this module only.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -946,12 +937,14 @@ impl SectionBuilder {
     }
 
     /// API guideline codes present in this section (e.g. `C-CONV`).
+    #[cfg(test)]
     pub fn guideline_codes(mut self, codes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.guideline_codes = codes.into_iter().map(Into::into).collect();
         self
     }
 
     /// Command keys this section documents (e.g. `cargo test`).
+    #[cfg(test)]
     pub fn command_keys(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.command_keys = keys.into_iter().map(Into::into).collect();
         self
