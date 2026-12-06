@@ -82,12 +82,14 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::commands::{CommandCatalog, command_inventory};
 use crate::error::AppError;
-use crate::mcp::protocol_error::{ErrorClass, ProtocolError};
+use crate::mcp::protocol_error::{ErrorClass, MAX_IDENTIFIER_BYTES, ProtocolError};
 #[cfg(test)]
 use crate::mcp::schema::SectionResourceView;
-use crate::mcp::schema::{CatalogResourceView, CommandEntryView, SectionView, SourceStatusView};
+use crate::mcp::schema::{
+    CatalogResourceView, CommandEntryView, CommandPageView, SectionView, SourceStatusView,
+};
 use crate::model::{SectionId, SnapshotId, SnapshotManifest};
-use crate::pagination::{CursorError, MAX_RESPONSE_BYTES};
+use crate::pagination::{Cursor, CursorError, FilterKey, MAX_RESPONSE_BYTES, Operation};
 use crate::provenance::{Instant, StaleThreshold};
 use crate::reads::ReadError;
 use crate::search::SectionIndex;
@@ -740,6 +742,18 @@ pub fn catalog_resource_view(
         }
     }
 
+    // 5. The concrete next-page URI (additive): when the command-catalog page is
+    //    truncated, advertise the exact command-catalog URI a client follows to
+    //    read the next page. It reuses this page's own continuation token — the
+    //    same `Operation::Catalog` / `FilterKey::all()` / no-query / snapshot
+    //    binding the command-page reader verifies — percent-encoded into the
+    //    `?cursor=` component, so the two discovery surfaces and the reader can
+    //    never drift apart.
+    let next_page_uri = match (inventory.truncated, inventory.next_cursor.as_deref()) {
+        (true, Some(token)) => Some(command_page_uri_continuation(snapshot_id, token)),
+        _ => None,
+    };
+
     Ok(CatalogResourceView {
         snapshot_id: snapshot_id.to_string(),
         corpus_hash,
@@ -747,6 +761,7 @@ pub fn catalog_resource_view(
         commands,
         resource_uris,
         next_cursor: inventory.next_cursor,
+        next_page_uri,
         truncated: inventory.truncated,
     })
 }
@@ -866,6 +881,415 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
 }
 
 // ---------------------------------------------------------------------------
+// Command-catalog pages (issue #199): a concrete, readable, byte-bounded,
+// URI-paginable resource the client can actually fetch
+// ---------------------------------------------------------------------------
+
+/// The fixed, conservative overhead the command-page wire frame carries beyond
+/// the JSON payload: the JSON-RPC/`contents` skeleton, the `application/json`
+/// MIME type, the frame newline, and the echoed request URI. The echoed URI is
+/// capped at [`MAX_IDENTIFIER_BYTES`] by the handler boundary's identifier cap
+/// before this read runs, and a well-formed command-page URI carries only
+/// URI-safe characters (a validated snapshot id, the literal `commands`
+/// segment, the literal `?cursor=` key, and a percent-encoded token), so its
+/// JSON escaping is a no-op and it contributes at most [`MAX_IDENTIFIER_BYTES`]
+/// bytes. Subtracting this envelope from [`MAX_RESPONSE_BYTES`] yields the
+/// payload budget every candidate page is measured against, so a page that
+/// fits the budget keeps the complete serialized frame under the cap.
+const COMMAND_PAGE_ENVELOPE_BYTES: usize = 256 + MAX_IDENTIFIER_BYTES;
+
+/// The payload budget every candidate command page is measured against: the
+/// full [`MAX_RESPONSE_BYTES`] cap minus the fixed [`COMMAND_PAGE_ENVELOPE_BYTES`]
+/// overhead. `saturating_sub` keeps this total if the cap ever shrinks below
+/// the envelope (a zero budget then rejects every candidate, never panics).
+fn command_page_payload_budget() -> usize {
+    MAX_RESPONSE_BYTES.saturating_sub(COMMAND_PAGE_ENVELOPE_BYTES)
+}
+
+/// Percent-encode a cursor token for a URI query component.
+///
+/// Every byte outside the RFC 3986 unreserved set (`A-Za-z0-9-._~`) becomes
+/// `%XX` (uppercase hex). Byte-level, so a multi-byte UTF-8 character encodes
+/// as its UTF-8 bytes. The inverse of [`percent_decode`]: a token encoded here
+/// always round-trips through the command-page URI's `?cursor=` component.
+fn percent_encode(input: &str) -> String {
+    const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if UNRESERVED.contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-decode a URI query component.
+///
+/// Strict about `%XX` escapes (each must be a valid hex-digit pair — `to_digit`
+/// parses only ASCII hex digits) and lenient about raw characters (a
+/// well-formed token is fully encoded, so a raw character is either
+/// unreserved or rejected downstream by the cursor parser). A non-UTF-8
+/// decode result is [`None`]: the caller reports a typed malformed URI, never
+/// a panic.
+fn percent_decode(input: &str) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let hi = chars.next()?.to_digit(16)?;
+        let lo = chars.next()?.to_digit(16)?;
+        bytes.push((hi * 16 + lo) as u8);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Build the concrete next-page URI: the command-catalog page URI carrying
+/// `token` as a percent-encoded `?cursor=` component.
+///
+/// The token is the very continuation the catalog resource's own inventory
+/// minted for this page (the same [`Operation::Catalog`] / [`FilterKey::all`] /
+/// no-query / snapshot binding [`read_command_page`] verifies), so the two
+/// discovery surfaces and the reader can never drift apart.
+fn command_page_uri_continuation(snapshot_id: &str, token: &str) -> String {
+    format!(
+        "{}?cursor={}",
+        command_page_uri(snapshot_id),
+        percent_encode(token)
+    )
+}
+
+/// Whether `uri` is a command-catalog page URI — with or without a `?cursor=`
+/// continuation — the coarse routing predicate [`DocsServer::dispatch_read`]
+/// uses to send `…/commands` URIs to the command-page reader instead of the
+/// section parser.
+///
+/// This is deliberately coarse: [`parse_command_page_uri`] is the sole
+/// authority on the full grammar, so a malformed query on a `commands` base
+/// still routes here and receives a precise [`CommandPageError::MalformedUri`]
+/// rather than the section parser's generic rejection.
+pub fn is_command_page_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix(SECTION_RESOURCE_PREFIX) else {
+        return false;
+    };
+    let Some((_snapshot_id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    tail == "commands" || tail.starts_with("commands?") || tail.starts_with("commands#")
+}
+
+/// A parsed command-catalog page URI: the snapshot it names, plus the optional
+/// continuation token (already percent-decoded).
+struct CommandPageUri {
+    snapshot_id: SnapshotId,
+    cursor_token: Option<String>,
+}
+
+/// Parse a command-catalog page URI, enforcing the exact form
+/// `rust-docs://snapshots/{snapshot}/commands[?cursor=<percent-encoded-token>]`.
+///
+/// Rejections (all [`CommandPageError::MalformedUri`], never a panic): a
+/// missing or extra prefix; a snapshot id that fails the [`SnapshotId`]
+/// grammar; any base segment other than `commands` (including an extra path
+/// segment); a `#` fragment anywhere; a second `?`; a `&`-joined pair (a
+/// duplicate `cursor` key is a duplicate pair); a missing `=`; a key other
+/// than `cursor`; an empty value; an empty decoded token; an invalid
+/// percent-escape; a non-UTF-8 decode result.
+///
+/// The snapshot binding and the cursor are *not* checked here:
+/// [`read_command_page`] checks the snapshot binding first, then the cursor,
+/// so a foreign snapshot is reported as a mismatch rather than as a cursor
+/// problem.
+fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError> {
+    fn malformed(uri: &str) -> CommandPageError {
+        CommandPageError::MalformedUri {
+            uri: uri.to_string(),
+        }
+    }
+    // 0. A fragment is never part of a resource URI this server reads.
+    if uri.contains('#') {
+        return Err(malformed(uri));
+    }
+    // 1. The exact prefix; the snapshot id is URI-safe (no `/`), so the first
+    //    `/` ends it.
+    let rest = uri
+        .strip_prefix(SECTION_RESOURCE_PREFIX)
+        .ok_or_else(|| malformed(uri))?;
+    let (snapshot_part, tail) = rest.split_once('/').ok_or_else(|| malformed(uri))?;
+    let snapshot_id = SnapshotId::from_str(snapshot_part).map_err(|_| malformed(uri))?;
+    // 2. The base segment is exactly `commands`, optionally carrying a
+    //    `?cursor=` query. Any other tail (a second path segment, a
+    //    `sections/` segment, …) is not the form.
+    let (base, query) = match tail.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (tail, None),
+    };
+    if base != "commands" {
+        return Err(malformed(uri));
+    }
+    // 3. The query is exactly one `cursor=<percent-encoded-token>` pair: no
+    //    second `?`, no `&`-joined pair, a non-empty value that decodes
+    //    strictly to a non-empty token.
+    let cursor_token = match query {
+        None => None,
+        Some(query) => {
+            if query.contains('?') || query.contains('&') {
+                return Err(malformed(uri));
+            }
+            let (key, value) = query.split_once('=').ok_or_else(|| malformed(uri))?;
+            if key != "cursor" || value.is_empty() {
+                return Err(malformed(uri));
+            }
+            let token = percent_decode(value).ok_or_else(|| malformed(uri))?;
+            if token.is_empty() {
+                return Err(malformed(uri));
+            }
+            Some(token)
+        }
+    };
+    Ok(CommandPageUri {
+        snapshot_id,
+        cursor_token,
+    })
+}
+
+/// The error a command-catalog page read surfaces. Every variant maps through
+/// the [048] [`ProtocolError`] contract to a version-aware error code without
+/// leaking an internal path or the raw client token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandPageError {
+    /// The URI is not of the exact canonical form
+    /// `rust-docs://snapshots/{snapshot}/commands[?cursor=<token>]` — a
+    /// missing or extra prefix, a non-`commands` segment, a fragment, a
+    /// second `?`, a duplicate or unknown query key, a missing `=`, an empty
+    /// value, an invalid percent-escape, or a non-UTF-8 decode. Maps to
+    /// `INVALID_PARAMS`.
+    MalformedUri { uri: String },
+    /// The URI names a snapshot other than the one the manifest serves. Maps
+    /// to `INVALID_PARAMS`.
+    MismatchedSnapshot { uri: String },
+    /// The continuation token is malformed (not a well-formed cursor of this
+    /// build's version) or bound to another operation/filter/snapshot. Maps
+    /// to `INVALID_PARAMS` through [`CursorError`]'s own class.
+    Cursor(CursorError),
+    /// The catalog's first entry exceeds the single-page payload budget: no
+    /// page can carry it, and an empty page would repeat forever. A bounded,
+    /// typed rejection (never a silent drop, never an empty repeated page).
+    /// Maps to `INTERNAL_ERROR` — an operational condition of the corpus, not
+    /// caller input.
+    EntryTooLarge { key: String },
+}
+
+impl fmt::Display for CommandPageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedUri { uri } => write!(
+                f,
+                "'{}' is not a canonical command-catalog page URI; expected \
+                 {}{{snapshot}}/commands[?cursor=<token>]",
+                uri, SECTION_RESOURCE_PREFIX
+            ),
+            Self::MismatchedSnapshot { uri } => write!(
+                f,
+                "command-catalog page URI '{}' names a snapshot other than the active one",
+                uri
+            ),
+            Self::Cursor(err) => write!(f, "{err}"),
+            // The key is server-controlled (drawn from the snapshot's own
+            // catalog, never from caller input), so echoing it is safe; the
+            // message carries no purpose text and no internal path.
+            Self::EntryTooLarge { key } => write!(
+                f,
+                "command-catalog entry '{key}' exceeds the single-page payload budget; \
+                 the catalog cannot be enumerated under the {MAX_RESPONSE_BYTES}-byte \
+                 response cap"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CommandPageError {}
+
+impl ProtocolError for CommandPageError {
+    fn error_class(&self) -> ErrorClass {
+        match self {
+            Self::MalformedUri { .. } | Self::MismatchedSnapshot { .. } => {
+                ErrorClass::InvalidParams
+            }
+            Self::Cursor(err) => err.error_class(),
+            Self::EntryTooLarge { .. } => ErrorClass::Internal,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::MalformedUri { .. } | Self::MismatchedSnapshot { .. } => self.to_string(),
+            Self::Cursor(err) => err.message(),
+            Self::EntryTooLarge { .. } => self.to_string(),
+        }
+    }
+
+    fn data(&self) -> Option<Value> {
+        match self {
+            Self::MalformedUri { uri } => Some(json!({ "uri": uri.clone() })),
+            Self::MismatchedSnapshot { uri } => Some(json!({ "uri": uri.clone() })),
+            Self::Cursor(err) => err.data(),
+            Self::EntryTooLarge { key } => Some(json!({ "key": key.clone() })),
+        }
+    }
+}
+
+/// Measure the payload a [`CommandPageView`] contributes to the wire frame:
+/// the view's compact JSON serialisation, then its JSON-string escape (the
+/// exact bytes `contents[].text` carries on the wire). A serialisation failure
+/// is the over-cap pattern — the frame cannot be measured, so it must be
+/// rejected — mirroring the inventory page measurement.
+fn command_page_payload_bytes(view: &CommandPageView) -> usize {
+    match serde_json::to_string(view) {
+        Ok(text) => serde_json::to_string(&text)
+            .map(|escaped| escaped.len())
+            .unwrap_or(MAX_RESPONSE_BYTES + 1),
+        Err(_) => MAX_RESPONSE_BYTES + 1,
+    }
+}
+
+/// Read a command-catalog page by its URI: the exact canonical form
+/// `rust-docs://snapshots/{snapshot}/commands[?cursor=<token>]`, served as a
+/// [`CommandPageView`].
+///
+/// This is the reader that closes issue #199's gap: the catalog resource
+/// advertises the command-catalog URI (and, when its page is truncated, the
+/// concrete `?cursor=` continuation URI), and this function is the exact read
+/// those URIs name. The page is filled greedily in catalog order until the
+/// next entry would push the measured payload — the view's escaped JSON,
+/// measured against the envelope-subtracted [`MAX_RESPONSE_BYTES`] budget —
+/// over the cap: an entry is never silently dropped, and an empty repeated
+/// page is never returned. A single entry that cannot fit any page yields the
+/// bounded [`CommandPageError::EntryTooLarge`].
+///
+/// The continuation is verified against the same binding the catalog
+/// resource's own inventory mints ([`Operation::Catalog`] /
+/// [`FilterKey::all`] / no query / the active snapshot): a foreign or
+/// malformed cursor is a typed [`CommandPageError::Cursor`], and a URI naming
+/// a foreign snapshot is [`CommandPageError::MismatchedSnapshot`]. Total and
+/// pure: no filesystem, no process, no network.
+pub fn read_command_page(
+    catalog: &CommandCatalog,
+    manifest: &SnapshotManifest,
+    uri: &str,
+) -> Result<CommandPageView, CommandPageError> {
+    // 1. The form: the exact canonical grammar, or a typed malformed URI.
+    let parsed = parse_command_page_uri(uri)?;
+    // 2. The snapshot binding is checked before any cursor parsing, so a
+    //    foreign snapshot is reported as a mismatch, never as a cursor
+    //    problem.
+    let snapshot_id = &manifest.body.snapshot_id;
+    if parsed.snapshot_id != *snapshot_id {
+        return Err(CommandPageError::MismatchedSnapshot {
+            uri: uri.to_string(),
+        });
+    }
+    // 3. The continuation: a well-formed token, verified against the same
+    //    operation/filter/query/snapshot binding the catalog resource mints.
+    let start = match parsed.cursor_token.as_deref() {
+        None => 0,
+        Some(token) => {
+            let cursor = Cursor::from_token(token).map_err(CommandPageError::Cursor)?;
+            cursor
+                .verify(Operation::Catalog, &FilterKey::all(), None, snapshot_id)
+                .map_err(CommandPageError::Cursor)?
+        }
+    };
+
+    // 4. The byte-bounded greedy page. Entries fill in catalog order until the
+    //    next entry would push the measured payload over the budget. The
+    //    candidate page for entry `k` carries a continuation at
+    //    `start + k + 1` when more entries follow, so the last accepted
+    //    candidate *is* the returned page: in the break path its continuation
+    //    points at the entry that did not fit, and in the exhaustion path the
+    //    final candidate is the terminal form (no continuation fields, which
+    //    are strictly smaller than the truncated candidate, so a candidate
+    //    that fits guarantees the terminal form fits).
+    let all = catalog.keys();
+    let remaining: &[String] = all.get(start..).unwrap_or(&[]);
+    let budget = command_page_payload_budget();
+    let mut chosen: Vec<CommandEntryView> = Vec::new();
+    let mut truncated = false;
+    let mut next_cursor: Option<String> = None;
+    let mut next_page_uri: Option<String> = None;
+    let mut k = 0;
+    while k < remaining.len() {
+        // Keys come from `catalog.keys()`, so they always resolve through
+        // `catalog.get` (the same entries back both); the `break` keeps this
+        // total without inventing a reachable branch.
+        let entry = match catalog.get(&remaining[k]) {
+            Ok(entry) => entry,
+            Err(_) => break,
+        };
+        let is_last = (k + 1) == remaining.len();
+        let candidate_cursor = if is_last {
+            None
+        } else {
+            Some(
+                Cursor::mint(
+                    Operation::Catalog,
+                    &FilterKey::all(),
+                    None,
+                    snapshot_id,
+                    start + k + 1,
+                )
+                .to_token(),
+            )
+        };
+        let mut candidate_commands = chosen.clone();
+        candidate_commands.push(catalog_entry_view_from(entry));
+        let candidate = CommandPageView {
+            snapshot_id: snapshot_id.as_str().to_string(),
+            commands: candidate_commands,
+            next_cursor: candidate_cursor.clone(),
+            next_page_uri: candidate_cursor
+                .as_deref()
+                .map(|token| command_page_uri_continuation(snapshot_id.as_str(), token)),
+            truncated: !is_last,
+        };
+        if command_page_payload_bytes(&candidate) > budget {
+            if chosen.is_empty() {
+                // This walk's very first entry already exceeds the
+                // single-page payload budget: no page can carry it, and an
+                // empty page would repeat forever. Surface a bounded, typed
+                // rejection instead — never a silent drop, never an empty
+                // repeated page.
+                return Err(CommandPageError::EntryTooLarge {
+                    key: remaining[k].clone(),
+                });
+            }
+            break;
+        }
+        chosen = candidate.commands;
+        truncated = candidate.truncated;
+        next_cursor = candidate.next_cursor;
+        next_page_uri = candidate.next_page_uri;
+        k += 1;
+    }
+
+    Ok(CommandPageView {
+        snapshot_id: snapshot_id.as_str().to_string(),
+        commands: chosen,
+        next_cursor,
+        next_page_uri,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests: AC1 + AC2, total, pure, offline. No upstream, no process, no network.
 // ---------------------------------------------------------------------------
 
@@ -874,7 +1298,7 @@ mod tests {
     use super::*;
 
     use crate::mcp::schema::{SectionResourceView, catalog_resource};
-    use crate::model::SectionId;
+    use crate::model::{CommandEntry, CommandKey, SectionId};
     use crate::pagination::{CursorError, MismatchField, Operation};
     use crate::registry::SourceCollection;
     use rmcp::model::ErrorCode;
@@ -1730,5 +2154,589 @@ mod tests {
             matches!(err, CursorError::Malformed(_)),
             "garbage is Malformed, got {err:?}"
         );
+    }
+
+    // ===== issue #199: the command-catalog page resource =================
+    //
+    // The catalog resource advertises a concrete, readable command-catalog
+    // page URI (and, when truncated, the concrete `?cursor=` continuation);
+    // these tests drive that exact read: the URI grammar, the routing, the
+    // byte-bounded page walk, and the typed rejections.
+
+    /// The catalog the server actually serves: the manifest's own published
+    /// entries (issue #149's "one resolvable snapshot catalog"). Unlike the
+    /// compact [`combined`] fixture, these entries carry the full upstream
+    /// excerpts, so their pages are large enough to split on bytes.
+    fn served_catalog(m: &SnapshotManifest) -> CommandCatalog {
+        CommandCatalog::from_entries(m.body.commands.clone())
+    }
+
+    /// A synthetic entry with the given key and purpose — the fixture for the
+    /// unpageable-entry rejection and the small, non-truncated catalog.
+    fn synthetic_entry(key: &str, purpose: &str) -> CommandEntry {
+        CommandEntry {
+            key: CommandKey::new(key).expect("a valid command key"),
+            purpose: purpose.to_string(),
+            upstream_sections: vec![],
+            syntax: vec![],
+            examples: vec![],
+            prerequisites: vec![],
+            compatibility: vec![],
+            effect_notes: vec![],
+        }
+    }
+
+    #[test]
+    fn the_percent_helpers_round_trip_a_cursor_token() {
+        // The cursor token's JSON punctuation (`{`, `}`, `"`, `:`, `,`) is
+        // percent-encoded into the URI query and decodes back byte-identically.
+        let token = r#"{"kind":"rmcp-cursor","version":1,"op":"catalog"}"#;
+        let encoded = percent_encode(token);
+        assert!(encoded.contains("%7B"), "the opening brace is encoded");
+        assert!(
+            !encoded.contains('{') && !encoded.contains('"'),
+            "no raw structural character survives encoding"
+        );
+        assert_eq!(percent_decode(&encoded).as_deref(), Some(token));
+        // Multi-byte UTF-8 survives the byte-level round trip.
+        let multibyte = "café — ünïcode";
+        assert_eq!(
+            percent_decode(&percent_encode(multibyte)).as_deref(),
+            Some(multibyte)
+        );
+        // Strict about invalid escapes and non-UTF-8 decode results.
+        assert!(
+            percent_decode("%zz").is_none(),
+            "a non-hex escape is rejected"
+        );
+        assert!(
+            percent_decode("%2").is_none(),
+            "a truncated escape is rejected"
+        );
+        assert!(percent_decode("%").is_none(), "a bare percent is rejected");
+        assert!(
+            percent_decode("%FF").is_none(),
+            "a non-UTF-8 byte pair is rejected, never a panic"
+        );
+    }
+
+    #[test]
+    fn the_command_page_continuation_uri_round_trips_through_the_parser() {
+        let m = snapshot();
+        let token = Cursor::mint(
+            Operation::Catalog,
+            &FilterKey::all(),
+            None,
+            &m.body.snapshot_id,
+            5,
+        )
+        .to_token();
+        let uri = command_page_uri_continuation(m.body.snapshot_id.as_str(), &token);
+        let parsed = parse_command_page_uri(&uri).expect("the continuation URI is canonical");
+        assert_eq!(parsed.snapshot_id, m.body.snapshot_id);
+        assert_eq!(
+            parsed.cursor_token.as_deref(),
+            Some(token.as_str()),
+            "the percent-encoded token decodes back to the minted token"
+        );
+        // The base form parses without a cursor.
+        let base = parse_command_page_uri(&command_page_uri(m.body.snapshot_id.as_str()))
+            .expect("the base URI is canonical");
+        assert_eq!(base.snapshot_id, m.body.snapshot_id);
+        assert_eq!(base.cursor_token, None);
+    }
+
+    #[test]
+    fn is_command_page_uri_routes_the_exact_page_forms() {
+        let m = snapshot();
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        // The three canonical forms route to the command-page reader.
+        assert!(is_command_page_uri(&base), "the base form routes");
+        assert!(
+            is_command_page_uri(&format!("{base}?cursor=abc")),
+            "the continuation form routes"
+        );
+        assert!(
+            is_command_page_uri(&format!("{base}#frag")),
+            "a fragment still routes so the parser rejects it precisely"
+        );
+        // Everything else does not.
+        assert!(
+            !is_command_page_uri(CATALOG_URI),
+            "the catalog resource does not route"
+        );
+        assert!(
+            !is_command_page_uri(&format!(
+                "rust-docs://snapshots/{}/sections/cargo",
+                m.body.snapshot_id
+            )),
+            "a section resource does not route"
+        );
+        assert!(
+            !is_command_page_uri(&format!(
+                "rust-docs://snapshots/{}/command",
+                m.body.snapshot_id
+            )),
+            "a near-miss segment does not route"
+        );
+        assert!(
+            !is_command_page_uri("rust-docs://snapshots"),
+            "the bare prefix does not route"
+        );
+        assert!(
+            !is_command_page_uri(&format!("rust-docs://snapshots/{}", m.body.snapshot_id)),
+            "a snapshot without a segment does not route"
+        );
+    }
+
+    #[test]
+    fn the_command_page_parser_rejects_malformed_uris() {
+        // The exact-grammar rejection table: every malformed form is a typed
+        // `MalformedUri`, never a panic and never a silent reinterpretation.
+        let m = snapshot();
+        let sid = m.body.snapshot_id.as_str();
+        let base = command_page_uri(sid);
+        let malformed = [
+            format!("{base}#frag"),                            // a fragment anywhere
+            format!("{base}?cursor=abc?def"),                  // a second `?`
+            format!("{base}/extra"),                           // an extra path segment
+            format!("{base}?cursor"),                          // a missing `=`
+            format!("{base}?cursor=abc&cursor=def"),           // a duplicate `cursor` key
+            format!("{base}?cursor=abc&other=1"),              // an extra `&` pair
+            format!("{base}?foo=abc"),                         // an unknown key
+            format!("{base}?cursor="),                         // an empty value
+            format!("{base}?cursor=%zz"),                      // a non-hex escape
+            format!("{base}?cursor=%2"),                       // a truncated escape
+            format!("{base}?cursor=%FF"),                      // a non-UTF-8 decode
+            format!("{base}?"),                                // a bare `?`
+            format!("rust-docs://snapshots/{sid}/sections/x"), // a sections segment
+            format!("rust-docs://snapshots/{sid}/command"),    // a near-miss segment
+            format!("rust-docs://snapshots/{sid}"),            // no segment at all
+            "rust-docs://snapshots//commands".to_string(),     // an empty snapshot id
+            "rust-docs://snapshots/!!!/commands".to_string(),  // a bad snapshot grammar
+            "https://example.com/commands".to_string(),        // a wrong prefix
+        ];
+        for uri in &malformed {
+            let err = match parse_command_page_uri(uri) {
+                Ok(_) => panic!("'{uri}' must be rejected, but it parsed"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, CommandPageError::MalformedUri { .. }),
+                "'{uri}' is MalformedUri, got {err:?}"
+            );
+        }
+        // A grammatically valid foreign snapshot is *not* a parse failure —
+        // it is the read-level snapshot mismatch (covered below).
+        let foreign = parse_command_page_uri("rust-docs://snapshots/other-snapshot/commands")
+            .expect("a foreign snapshot is grammatically valid");
+        assert_eq!(foreign.snapshot_id.as_str(), "other-snapshot");
+    }
+
+    #[test]
+    fn the_command_page_read_serves_the_first_byte_bounded_page() {
+        // The served catalog's first page: an ordered prefix of the catalog,
+        // every entry carrying its key, purpose, and source references, the
+        // measured payload within the envelope-subtracted budget, and both
+        // continuations when truncated.
+        let m = snapshot();
+        let catalog = served_catalog(&m);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        let view = read_command_page(&catalog, &m, &base).expect("the first page reads");
+
+        assert!(!view.commands.is_empty(), "the first page is non-empty");
+        for entry in &view.commands {
+            assert!(!entry.key.is_empty(), "each entry has a key");
+            assert!(!entry.purpose.is_empty(), "each entry has a purpose");
+            assert!(
+                !entry.upstream_sections.is_empty(),
+                "each entry cites its upstream sections (source references)"
+            );
+        }
+        let keys: Vec<String> = view.commands.iter().map(|e| e.key.clone()).collect();
+        let all = catalog.keys();
+        assert!(
+            all.starts_with(&keys),
+            "the first page is an ordered prefix of the catalog"
+        );
+        assert!(
+            keys.len() < all.len(),
+            "the served catalog byte-splits: the first page stops before the end"
+        );
+        // Truncated, with both continuations: the raw token and the concrete
+        // URI that carries it percent-encoded.
+        assert!(view.truncated, "the page is truncated");
+        assert!(
+            view.next_cursor.is_some(),
+            "a truncated page carries the raw token"
+        );
+        let next_uri = view
+            .next_page_uri
+            .clone()
+            .expect("a truncated page carries the concrete next-page URI");
+        assert!(
+            next_uri.starts_with(&base),
+            "the continuation URI extends the base URI: {next_uri}"
+        );
+        assert!(
+            next_uri.contains("?cursor="),
+            "the continuation carries the cursor"
+        );
+        // The measured payload fits the envelope-subtracted budget, and the
+        // two plus the envelope are exactly the cap.
+        assert!(
+            command_page_payload_bytes(&view) <= command_page_payload_budget(),
+            "the page fits the payload budget"
+        );
+        assert_eq!(
+            command_page_payload_budget() + COMMAND_PAGE_ENVELOPE_BYTES,
+            MAX_RESPONSE_BYTES,
+            "the budget and envelope account for the whole cap"
+        );
+    }
+
+    #[test]
+    fn walking_command_pages_by_uri_reproduces_the_catalog_in_order() {
+        // AC: a client follows *only* the returned `next_page_uri` — never
+        // re-deriving a cursor — and reads the full catalog in order: no gaps,
+        // no duplicates, no repeats; every entry keeps its purpose and source
+        // references; the final page carries no continuation.
+        let m = snapshot();
+        let catalog = served_catalog(&m);
+        let expected = catalog.keys();
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut uri = base.clone();
+        let mut pages = 0;
+        loop {
+            let view = read_command_page(&catalog, &m, &uri)
+                .unwrap_or_else(|e| panic!("the advertised URI '{uri}' must read: {e}"));
+            for entry in &view.commands {
+                assert!(!entry.purpose.is_empty(), "each entry keeps its purpose");
+                assert!(
+                    !entry.upstream_sections.is_empty(),
+                    "each entry keeps its source references"
+                );
+                seen.push(entry.key.clone());
+            }
+            // Every page's measured payload fits the cap with its envelope.
+            assert!(
+                command_page_payload_bytes(&view) <= command_page_payload_budget(),
+                "page {pages} fits the payload budget"
+            );
+            pages += 1;
+            assert!(
+                pages <= 64,
+                "the catalog paginates in a bounded number of pages"
+            );
+            match (&view.next_page_uri, view.truncated) {
+                (Some(next), true) => {
+                    assert!(
+                        view.next_cursor.is_some(),
+                        "a truncated page carries both continuations"
+                    );
+                    uri = next.clone();
+                }
+                (None, false) => {
+                    assert!(
+                        view.next_cursor.is_none(),
+                        "the final page carries no continuation"
+                    );
+                    break;
+                }
+                (other, truncated) => {
+                    panic!("inconsistent continuation: {other:?}, truncated={truncated}")
+                }
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "the walked pages equal the full catalog in order"
+        );
+        assert!(
+            pages >= 2,
+            "the served corpus byte-splits into at least two pages"
+        );
+        // No key appears twice across pages.
+        let mut sorted = seen.clone();
+        sorted.sort();
+        let mut deduped = sorted.clone();
+        deduped.dedup();
+        assert_eq!(deduped, sorted, "no key is repeated across pages");
+    }
+
+    #[test]
+    fn an_unpageable_entry_yields_a_bounded_typed_rejection() {
+        // A single entry larger than the payload budget can never be carried:
+        // surface a bounded, typed rejection — never a silent drop, never an
+        // empty repeated page.
+        let m = snapshot();
+        let purpose = "x".repeat(command_page_payload_budget() + 1024);
+        let catalog = CommandCatalog::from_entries(vec![synthetic_entry("cargo huge", &purpose)]);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        let err = read_command_page(&catalog, &m, &base)
+            .expect_err("an unpageable entry is rejected, not silently dropped");
+        match &err {
+            CommandPageError::EntryTooLarge { key } => {
+                assert_eq!(key, "cargo huge", "the rejection names the entry");
+            }
+            other => panic!("expected EntryTooLarge, got {other:?}"),
+        }
+        // The message is bounded: it names the key and the cap, and never the
+        // purpose text or an internal path.
+        let msg = err.to_string();
+        assert!(msg.contains("cargo huge"), "the message names the entry");
+        assert!(
+            msg.contains(&MAX_RESPONSE_BYTES.to_string()),
+            "the message names the cap"
+        );
+        assert!(!msg.contains(&purpose), "the purpose text is never echoed");
+        assert!(
+            msg.len() < 512,
+            "the message stays bounded, got {} bytes",
+            msg.len()
+        );
+        // Internal class: an operational condition of the corpus, not caller
+        // input.
+        assert_eq!(err.error_class(), ErrorClass::Internal);
+    }
+
+    #[test]
+    fn a_later_unpageable_entry_keeps_the_earlier_page_and_rejects_itself() {
+        // The greedy fill keeps the pages that *do* fit and advances the
+        // continuation past them; the unpageable entry is then rejected on its
+        // own page read — the walk stops with a typed error, never an empty
+        // repeated page.
+        let m = snapshot();
+        let small = synthetic_entry("cargo small", "a small purpose");
+        let big = synthetic_entry(
+            "cargo big",
+            &"x".repeat(command_page_payload_budget() + 1024),
+        );
+        let catalog = CommandCatalog::from_entries(vec![small, big]);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        // Page 1 carries the small entry and advances the continuation.
+        let page = read_command_page(&catalog, &m, &base).expect("the first page reads");
+        assert_eq!(page.commands.len(), 1, "the fitting entry is served");
+        assert_eq!(page.commands[0].key, "cargo small");
+        assert!(page.truncated, "the page knows more entries follow");
+        let next_uri = page.next_page_uri.clone().expect("the continuation URI");
+        // Page 2: the only remaining entry is unpageable — typed rejection.
+        let err = read_command_page(&catalog, &m, &next_uri)
+            .expect_err("the unpageable entry is rejected");
+        assert!(
+            matches!(err, CommandPageError::EntryTooLarge { ref key } if key == "cargo big"),
+            "the rejection names the unpageable entry, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn the_root_catalog_next_page_uri_is_present_iff_truncated() {
+        let m = snapshot();
+        // Truncated (the default page of the many-key catalog): the concrete
+        // continuation URI is advertised, it is exactly the read the
+        // command-page reader serves, and it resumes after the first page.
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+            .expect("the catalog builds");
+        assert!(view.truncated, "the bundled catalog page is truncated");
+        let next_uri = view
+            .next_page_uri
+            .clone()
+            .expect("a truncated catalog advertises the next-page URI");
+        assert!(
+            next_uri.starts_with(&command_page_uri(m.body.snapshot_id.as_str())),
+            "the advertised URI extends the command-catalog URI"
+        );
+        assert!(
+            next_uri.contains("?cursor="),
+            "the advertised URI carries the cursor"
+        );
+        // The advertised URI parses, its cursor verifies against the catalog
+        // binding, and reading it returns the next page.
+        let parsed = parse_command_page_uri(&next_uri).expect("the advertised URI is canonical");
+        let token = parsed
+            .cursor_token
+            .as_deref()
+            .expect("the advertised URI carries a cursor");
+        let cursor = Cursor::from_token(token).expect("the advertised cursor is well-formed");
+        let offset = cursor
+            .verify(
+                Operation::Catalog,
+                &FilterKey::all(),
+                None,
+                &m.body.snapshot_id,
+            )
+            .expect("the advertised cursor verifies against the catalog binding");
+        assert_eq!(
+            offset,
+            view.commands.len(),
+            "the continuation resumes after the advertised page"
+        );
+        let page2 = read_command_page(&catalog(), &m, &next_uri).expect("the advertised URI reads");
+        assert!(!page2.commands.is_empty(), "the next page is non-empty");
+        assert_ne!(
+            page2.commands[0].key, view.commands[0].key,
+            "the next page advances past the first page"
+        );
+
+        // Non-truncated (a small catalog under the limit): the field is
+        // absent — present *iff* truncated.
+        let small = CommandCatalog::from_entries(vec![
+            synthetic_entry("cargo a", "first"),
+            synthetic_entry("cargo b", "second"),
+            synthetic_entry("cargo c", "third"),
+        ]);
+        let full = catalog_resource_view(&m, &small, Some(5), None, as_of(), threshold())
+            .expect("the small catalog builds");
+        assert!(!full.truncated, "a three-entry catalog is not truncated");
+        assert!(
+            full.next_page_uri.is_none(),
+            "a non-truncated catalog omits the next-page URI"
+        );
+        assert!(
+            full.next_cursor.is_none(),
+            "a non-truncated catalog omits the cursor"
+        );
+    }
+
+    #[test]
+    fn the_command_page_read_is_deterministic() {
+        // Two reads of the same inputs are byte-identical: an immutable
+        // snapshot yields a fixed page.
+        let m = snapshot();
+        let catalog = served_catalog(&m);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        let a = read_command_page(&catalog, &m, &base).expect("the first read");
+        let b = read_command_page(&catalog, &m, &base).expect("the second read");
+        assert_eq!(
+            serde_json::to_string(&a).expect("serialise"),
+            serde_json::to_string(&b).expect("serialise"),
+            "two reads of the same inputs are byte-identical"
+        );
+    }
+
+    #[test]
+    fn the_command_page_reader_rejects_foreign_and_malformed_cursors() {
+        let m = snapshot();
+        let catalog = served_catalog(&m);
+        let sid = &m.body.snapshot_id;
+        let base = command_page_uri(sid.as_str());
+
+        // A cursor minted for another operation cannot continue the catalog.
+        let wrong_op = Cursor::mint(Operation::Search, &FilterKey::all(), None, sid, 0).to_token();
+        let uri = command_page_uri_continuation(sid.as_str(), &wrong_op);
+        let err = read_command_page(&catalog, &m, &uri).expect_err("a wrong-op cursor is rejected");
+        match &err {
+            CommandPageError::Cursor(CursorError::Mismatch { field, .. }) => {
+                assert_eq!(
+                    *field,
+                    MismatchField::Operation,
+                    "the operation mismatch is named"
+                );
+            }
+            other => panic!("expected an operation mismatch, got {other:?}"),
+        }
+
+        // A cursor minted under another snapshot cannot continue this one.
+        let foreign = SnapshotId::new("other-snapshot").expect("a valid foreign snapshot id");
+        let wrong_snap =
+            Cursor::mint(Operation::Catalog, &FilterKey::all(), None, &foreign, 0).to_token();
+        let uri = command_page_uri_continuation(sid.as_str(), &wrong_snap);
+        let err =
+            read_command_page(&catalog, &m, &uri).expect_err("a wrong-snapshot cursor is rejected");
+        match &err {
+            CommandPageError::Cursor(CursorError::Mismatch { field, .. }) => {
+                assert_eq!(
+                    *field,
+                    MismatchField::Snapshot,
+                    "the snapshot mismatch is named"
+                );
+            }
+            other => panic!("expected a snapshot mismatch, got {other:?}"),
+        }
+
+        // A URI naming a foreign snapshot is the snapshot mismatch — checked
+        // before any cursor parsing, so even a well-formed cursor for the
+        // active snapshot is reported as the URI's own snapshot mismatch.
+        let foreign_uri = command_page_uri(foreign.as_str());
+        let err = read_command_page(&catalog, &m, &foreign_uri)
+            .expect_err("a foreign-snapshot URI is rejected");
+        assert!(
+            matches!(err, CommandPageError::MismatchedSnapshot { .. }),
+            "a foreign-snapshot URI is a mismatch, got {err:?}"
+        );
+        let active_cursor =
+            Cursor::mint(Operation::Catalog, &FilterKey::all(), None, sid, 0).to_token();
+        let foreign_with_cursor = command_page_uri_continuation(foreign.as_str(), &active_cursor);
+        let err = read_command_page(&catalog, &m, &foreign_with_cursor)
+            .expect_err("a foreign-snapshot URI with a cursor is still a mismatch");
+        assert!(
+            matches!(err, CommandPageError::MismatchedSnapshot { .. }),
+            "the snapshot binding is checked before the cursor, got {err:?}"
+        );
+
+        // A raw (unencoded) non-cursor token is a malformed cursor.
+        let uri = format!("{base}?cursor=not-a-cursor");
+        let err = read_command_page(&catalog, &m, &uri).expect_err("garbage is rejected");
+        assert!(
+            matches!(err, CommandPageError::Cursor(CursorError::Malformed(_))),
+            "garbage is Malformed, got {err:?}"
+        );
+
+        // A percent-encoded garbage token decodes and is still malformed.
+        let uri = command_page_uri_continuation(sid.as_str(), "not a \"cursor\"");
+        let err = read_command_page(&catalog, &m, &uri).expect_err("encoded garbage is rejected");
+        assert!(
+            matches!(err, CommandPageError::Cursor(CursorError::Malformed(_))),
+            "encoded garbage is Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn the_command_page_errors_map_to_version_aware_protocol_errors() {
+        // The [048] contract maps each variant to its version-aware code:
+        // malformed/foreign are caller-input problems (INVALID_PARAMS), a
+        // cursor error delegates to `CursorError`'s own class, and an
+        // unpageable entry is an operational condition (INTERNAL_ERROR).
+        use rmcp::model::ProtocolVersion;
+        let version = Some(&ProtocolVersion::V_2025_11_25);
+
+        let malformed = CommandPageError::MalformedUri {
+            uri: "bad".to_string(),
+        };
+        assert_eq!(malformed.error_class(), ErrorClass::InvalidParams);
+        assert_eq!(
+            malformed.protocol_error(version).code,
+            ErrorCode::INVALID_PARAMS
+        );
+
+        let foreign = CommandPageError::MismatchedSnapshot {
+            uri: "bad".to_string(),
+        };
+        assert_eq!(foreign.error_class(), ErrorClass::InvalidParams);
+        assert_eq!(
+            foreign.protocol_error(version).code,
+            ErrorCode::INVALID_PARAMS
+        );
+
+        let cursor_err = CommandPageError::Cursor(CursorError::Malformed("x".to_string()));
+        assert_eq!(cursor_err.error_class(), ErrorClass::InvalidParams);
+        assert_eq!(
+            cursor_err.protocol_error(version).code,
+            ErrorCode::INVALID_PARAMS
+        );
+
+        let too_large = CommandPageError::EntryTooLarge {
+            key: "cargo huge".to_string(),
+        };
+        assert_eq!(too_large.error_class(), ErrorClass::Internal);
+        assert_eq!(
+            too_large.protocol_error(version).code,
+            ErrorCode::INTERNAL_ERROR
+        );
+        // The data payload carries the server-controlled key.
+        let data = too_large.data().expect("the data payload");
+        assert_eq!(data["key"], json!("cargo huge"));
     }
 }

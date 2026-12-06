@@ -16,6 +16,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The command-catalog resource is now readable and paginable over stdio**
+  ([#199](https://github.com/ThiagoEvoa/rust-mcp/issues/199)). In v0.1.0 the
+  catalog resource and `list_sources` advertised the command-catalog page URI
+  (`rust-docs://snapshots/{snapshot_id}/commands`), but `resources/read` against
+  it failed, and a truncated root catalog returned a raw `next_cursor` with no
+  concrete next-page URI to follow. `resources/read` now serves the advertised
+  command-catalog URI as a bounded, paginated page, and every non-final page
+  carries an additive `next_page_uri` — the exact URI to pass to the next
+  `resources/read` request — alongside the existing `next_cursor`. Following the
+  returned URIs reads the full ordered catalog once, with an explicit end; the
+  five tools, section resources, and the immutable offline snapshot are
+  unchanged. Malformed, repeated, wrong-operation, wrong-snapshot, and over-cap
+  continuation URIs are rejected with bounded, version-appropriate errors.
+
+  Example — read the first page, then follow the `next_page_uri` it returns:
+
+  ```jsonc
+  {"jsonrpc":"2.0","id":1,"method":"resources/read",
+   "params":{"uri":"rust-docs://snapshots/rust-docs-bundled-seed/commands"}}
+  ```
+
+  The response's `result.contents[0].text` is the page JSON. When `truncated` is
+  `true`, it carries `next_page_uri` (an opaque, percent-encoded token) — pass
+  that URI, unchanged, to the next read:
+
+  ```jsonc
+  {"jsonrpc":"2.0","id":2,"method":"resources/read",
+   "params":{"uri":"rust-docs://snapshots/rust-docs-bundled-seed/commands?cursor=%7B%22kind%22%3A%22rmcp-cursor%22%2C%22version%22%3A1%2C%22op%22%3A%22catalog%22%2C%22filter%22%3A%22all%22%2C%22query%22%3Anull%2C%22snapshot%22%3A%22rust-docs-bundled-seed%22%2C%22offset%22%3A27%7D"}}
+  ```
+
+  The final page carries neither `next_cursor` nor `next_page_uri`.
+
 ## [0.1.0] - 2026-11-19
 
 First public source release of `rust-docs-mcp`, a local stdio MCP server that
@@ -41,8 +75,14 @@ of [`plan.md`](plan.md) §10 — with the acceptance audit recorded in
 - **Catalog and section resources** over the same corpus: the
   `rust-docs://catalog` resource (the bounded, paginated catalog of source
   collections and command entries for the active snapshot) and concrete
-  section resources (`rust-docs://snapshots/{snapshot_id}/sections/{section_id}`)
-  with paginated command-catalog pages.
+  section resources (`rust-docs://snapshots/{snapshot_id}/sections/{section_id}`).
+  The catalog also advertised the snapshot's command-catalog page URI
+  (`rust-docs://snapshots/{snapshot_id}/commands`) — the same URI
+  `list_sources` exposes as `command_catalog_uri` — but this release did not yet
+  wire `resources/read` to that page: reading the advertised URI failed, and a
+  truncated root catalog offered only a raw `next_cursor` with no concrete
+  next-page URI to follow. (The command-catalog page became readable in the
+  Unreleased fix below.)
 - **An immutable local snapshot model**: retrieval works offline from a bundled
   or previously synchronized snapshot; `sync` is the only command that uses the
   network and publishes a new snapshot atomically, preserving the last valid

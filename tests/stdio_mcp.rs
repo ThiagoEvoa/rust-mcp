@@ -2662,3 +2662,494 @@ async fn concurrent_large_guidance_burst_responds_and_shuts_down_cleanly() {
         "the server must not panic on EOF/cancellation; stderr: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #199 — the command-catalog page resource is readable and paginable over the
+// real stdio surface. The catalog resource and `list_sources` advertise the
+// concrete command-catalog URI (`rust-docs://snapshots/{snapshot}/commands`);
+// this is the exact read a client follows, proved against the *real* spawned
+// `serve` binary:
+//
+//   * **Both discovery surfaces serve the first page.** The catalog resource's
+//     `resource_uris` and `list_sources`'s `command_catalog_uri` name the same
+//     URI, and reading it yields a successful, cap-bounded `CommandPageView`.
+//   * **The walk follows only returned URIs.** Starting at the exact catalog
+//     URI, every subsequent page is read from the previous page's
+//     `next_page_uri` — nothing is re-derived. The concatenated keys are the
+//     same snapshot's full inventory in catalog order (no gaps, no duplicates,
+//     no repeated page), every entry keeps its purpose and its cited upstream
+//     sections, and the final page carries no continuation of either form.
+//     The bundled fixture is large enough that the byte-bounded reader splits
+//     it across pages, so the walk is a multi-page walk.
+//   * **The root catalog's own continuation is exercised.** The root catalog
+//     page is count-truncated at the default limit, so it advertises a concrete
+//     `?cursor=` continuation URI; reading that URI resumes the catalog stream
+//     immediately after the root page.
+//   * **The five-tool / section-resource surfaces still work** through the same
+//     session (the regression half of the issue's AC).
+//
+// The companion rejection test proves the typed rejections over the same wire:
+// a malformed cursor, a duplicate `cursor` key, a wrong-operation token, a
+// wrong-snapshot token, a foreign-snapshot URI, and an over-cap URI each yield
+// a bounded, version-appropriate `INVALID_PARAMS`.
+// ---------------------------------------------------------------------------
+
+/// Percent-encode a cursor token exactly as the server's `?cursor=` component
+/// carries it: every byte outside the unreserved set `A-Za-z0-9-._~`.
+fn percent_encode_cursor_token(token: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(token.len());
+    for byte in token.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push(HEX[usize::from(byte >> 4)] as char);
+                encoded.push(HEX[usize::from(byte & 0x0F)] as char);
+            }
+        }
+    }
+    encoded
+}
+
+/// A hand-built, well-formed catalog cursor token bound to the given
+/// operation, snapshot, and offset — the shape the server mints, so a
+/// foreign-cursor rejection proof can vary exactly one bound field.
+fn hand_built_catalog_token(op: &str, snapshot: &str, offset: usize) -> String {
+    format!(
+        "{{\"kind\":\"rmcp-cursor\",\"version\":1,\"op\":\"{op}\",\"filter\":\"all\",\
+         \"query\":null,\"snapshot\":\"{snapshot}\",\"offset\":{offset}}}"
+    )
+}
+
+/// Parse the JSON payload a successful `resources/read` response carries in
+/// `contents[0].text`, failing with `context` on any shape mismatch.
+fn resource_text_payload(response: &Value, context: &str) -> Value {
+    assert_eq!(
+        response.get("error"),
+        None,
+        "{context}: the resource read must succeed: {response}"
+    );
+    let contents = response["result"]["contents"]
+        .as_array()
+        .expect("`contents` is an array");
+    let text = contents[0]["text"]
+        .as_str()
+        .expect("`contents[0].text` is a JSON string");
+    serde_json::from_str(text).unwrap_or_else(|e| {
+        panic!("{context}: the resource payload must parse as JSON ({e}): {text}")
+    })
+}
+
+/// #199: the command-catalog page resource is readable from both discovery
+/// surfaces and walks losslessly over the real stdio surface, following only
+/// the URIs each page returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_catalog_page_is_readable_and_walkable_over_stdio() {
+    let mut client = Client::new().await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    // ---- Discovery surface A: the catalog resource. ------------------------
+    let catalog = client.read_resource(CATALOG_URI).await;
+    assert_eq!(
+        catalog.get("error"),
+        None,
+        "the catalog resource must read: {catalog}"
+    );
+    let catalog_bytes = serialized_frame_bytes(&catalog);
+    assert!(
+        catalog_bytes <= MAX_RESPONSE_BYTES,
+        "the catalog resource frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {catalog_bytes} bytes"
+    );
+    let catalog_payload = resource_text_payload(&catalog, "the catalog resource");
+    assert_eq!(
+        catalog_payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the catalog names the active snapshot"
+    );
+    let resource_uris = catalog_payload["resource_uris"]
+        .as_array()
+        .expect("the catalog advertises concrete resource URIs");
+    assert_eq!(
+        resource_uris[0],
+        json!(catalog_uri),
+        "the catalog's first concrete resource URI is the command-catalog page URI"
+    );
+    // The root page is count-truncated at the default limit against the
+    // bundled corpus, so it carries both continuation forms.
+    assert_eq!(
+        catalog_payload["truncated"],
+        json!(true),
+        "the root catalog page is truncated at the default limit"
+    );
+    let root_next_uri = catalog_payload["next_page_uri"]
+        .as_str()
+        .expect("a truncated root catalog advertises the concrete next-page URI");
+    assert!(
+        root_next_uri.starts_with(&format!("{catalog_uri}?cursor=")),
+        "the root continuation is the command-catalog URI carrying the \
+         percent-encoded token, got {root_next_uri}"
+    );
+    assert!(
+        catalog_payload["next_cursor"].is_string(),
+        "the truncated root catalog also carries the raw cursor token"
+    );
+    let root_keys: Vec<String> = catalog_payload["commands"]
+        .as_array()
+        .expect("the catalog page carries command entries")
+        .iter()
+        .filter_map(|entry| entry["key"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !root_keys.is_empty(),
+        "the root catalog page carries its first page of entries"
+    );
+
+    // ---- Discovery surface B: `list_sources` names the same URI and the
+    // full ordered inventory the walk must reproduce. ------------------------
+    let list = client.call_tool("list_sources", json!({})).await;
+    assert_eq!(list.get("error"), None, "list_sources must succeed: {list}");
+    let list_structured = &list["result"]["structuredContent"];
+    assert_eq!(
+        list_structured["command_catalog_uri"],
+        json!(catalog_uri),
+        "list_sources names the same command-catalog URI the catalog resource \
+         advertises"
+    );
+    let inventory: Vec<String> = list_structured["commands"]
+        .as_array()
+        .expect("list_sources carries the command keys")
+        .iter()
+        .filter_map(|key| key.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !inventory.is_empty(),
+        "the active snapshot's command inventory is non-empty"
+    );
+    let unique_inventory: std::collections::BTreeSet<&String> = inventory.iter().collect();
+    assert_eq!(
+        unique_inventory.len(),
+        inventory.len(),
+        "the inventory has no duplicate keys"
+    );
+
+    // ---- The root catalog's own continuation is exercised. -----------------
+    let root_resume = client.read_resource(root_next_uri).await;
+    assert_eq!(
+        root_resume.get("error"),
+        None,
+        "the root catalog's continuation URI must read: {root_resume}"
+    );
+    let root_resume_bytes = serialized_frame_bytes(&root_resume);
+    assert!(
+        root_resume_bytes <= MAX_RESPONSE_BYTES,
+        "the root continuation frame must stay under the {MAX_RESPONSE_BYTES}-byte \
+         cap, but was {root_resume_bytes} bytes"
+    );
+    let root_resume_payload = resource_text_payload(&root_resume, "the root continuation");
+    assert_eq!(
+        root_resume_payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the resumed page is read from the same snapshot"
+    );
+    let resumed_first_key = root_resume_payload["commands"]
+        .as_array()
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry["key"].as_str())
+        .expect("the resumed page carries entries");
+    assert_eq!(
+        resumed_first_key,
+        inventory.get(root_keys.len()).cloned().unwrap_or_default(),
+        "the root continuation resumes immediately after the root page"
+    );
+
+    // ---- Both surfaces serve the identical first page. ---------------------
+    let first_from_catalog = client
+        .read_resource(resource_uris[0].as_str().expect("a URI"))
+        .await;
+    let first_from_list = client
+        .read_resource(
+            list_structured["command_catalog_uri"]
+                .as_str()
+                .expect("a URI"),
+        )
+        .await;
+    let first_payload = resource_text_payload(&first_from_catalog, "the first page");
+    let list_payload = resource_text_payload(&first_from_list, "the first page");
+    assert_eq!(
+        first_payload, list_payload,
+        "both discovery surfaces serve the identical first page"
+    );
+    assert_eq!(
+        first_payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the first page names the active snapshot"
+    );
+    assert_eq!(
+        first_payload["truncated"],
+        json!(true),
+        "the bundled fixture byte-splits: the first page is truncated"
+    );
+    assert!(
+        first_payload["next_cursor"].is_string(),
+        "the first page carries the raw continuation token"
+    );
+    let first_next_uri = first_payload["next_page_uri"]
+        .as_str()
+        .expect("the truncated first page carries the concrete continuation URI");
+    assert!(
+        first_next_uri.starts_with(&format!("{catalog_uri}?cursor=")),
+        "the continuation is the command-catalog URI carrying the percent-encoded \
+         token, got {first_next_uri}"
+    );
+
+    // ---- The walk: start at the exact catalog URI and follow only the URIs
+    // each page returns, collecting every page. -------------------------------
+    let mut walked: Vec<String> = Vec::new();
+    let mut visited_uris: Vec<String> = Vec::new();
+    let mut pages = 0usize;
+    let mut next_uri = Some(catalog_uri.clone());
+    while let Some(uri) = next_uri {
+        assert!(
+            !visited_uris.contains(&uri),
+            "the walk repeats a page URI ({uri}); a continuation must always advance"
+        );
+        visited_uris.push(uri.clone());
+        let response = client.read_resource(&uri).await;
+        assert_eq!(
+            response.get("error"),
+            None,
+            "the page at {uri} must read: {response}"
+        );
+        let bytes = serialized_frame_bytes(&response);
+        assert!(
+            bytes <= MAX_RESPONSE_BYTES,
+            "the page frame at {uri} must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+             but was {bytes} bytes"
+        );
+        let payload = resource_text_payload(&response, &format!("the page at {uri}"));
+        assert_eq!(
+            payload["snapshot_id"],
+            json!(SNAPSHOT_ID),
+            "every page is read from the same snapshot"
+        );
+        let entries = payload["commands"]
+            .as_array()
+            .expect("every page carries its command entries");
+        for entry in entries {
+            let key = entry["key"].as_str().expect("every entry carries its key");
+            walked.push(key.to_string());
+            assert!(
+                entry["purpose"]
+                    .as_str()
+                    .is_some_and(|purpose| !purpose.is_empty()),
+                "every entry keeps its purpose: {entry}"
+            );
+            let upstream = entry["upstream_sections"].as_array();
+            assert!(
+                upstream.is_some_and(|sections| !sections.is_empty()),
+                "every entry keeps its cited upstream sections: {entry}"
+            );
+        }
+        let truncated = payload["truncated"]
+            .as_bool()
+            .expect("every page carries its truncation flag");
+        pages += 1;
+        if truncated {
+            assert!(
+                payload["next_cursor"].is_string(),
+                "a truncated page carries the raw continuation token: {payload}"
+            );
+            next_uri = match payload["next_page_uri"].as_str() {
+                Some(uri) => Some(uri.to_string()),
+                None => {
+                    panic!("a truncated page carries the concrete continuation URI: {payload}")
+                }
+            };
+        } else {
+            // The final page carries no continuation of either form.
+            assert!(
+                payload.get("next_cursor").is_none(),
+                "the final page carries no next_cursor: {payload}"
+            );
+            assert!(
+                payload.get("next_page_uri").is_none(),
+                "the final page carries no next_page_uri: {payload}"
+            );
+            next_uri = None;
+        }
+        assert!(
+            pages <= 64,
+            "the walk must terminate within a bounded page count"
+        );
+    }
+
+    // ---- The walk reproduced the full inventory, in order, losslessly. -----
+    assert!(
+        pages >= 2,
+        "the bundled fixture must byte-split into at least two pages, got {pages}"
+    );
+    assert_eq!(
+        walked, inventory,
+        "the walk concatenates to the same snapshot's full inventory in catalog \
+         order — no gaps, no duplicates, no repeats"
+    );
+    assert_eq!(
+        &walked[..root_keys.len()],
+        root_keys.as_slice(),
+        "the root catalog page is the walk's prefix"
+    );
+
+    // ---- The neighbouring surfaces still work through the same session. ----
+    let section = client
+        .read_resource(&section_resource_uri(
+            "api-guidelines/about#rust-api-guidelines",
+        ))
+        .await;
+    assert_eq!(
+        section.get("error"),
+        None,
+        "section resources still read: {section}"
+    );
+    let guidance = client
+        .call_tool("get_command_guidance", json!({ "command": walked[0] }))
+        .await;
+    assert_eq!(
+        guidance.get("error"),
+        None,
+        "get_command_guidance still serves a walked command: {guidance}"
+    );
+    let guidance_bytes = serialized_frame_bytes(&guidance);
+    assert!(
+        guidance_bytes <= MAX_RESPONSE_BYTES,
+        "the guidance frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {guidance_bytes} bytes"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// #199: the command-catalog page's typed rejections are bounded,
+/// version-appropriate `INVALID_PARAMS` errors over the real stdio surface —
+/// a malformed cursor token, a duplicate `cursor` query key, a wrong-operation
+/// token, a wrong-snapshot token, a foreign-snapshot URI, and an over-cap URI.
+/// A valid page still reads after every rejection: none of them corrupts the
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_catalog_page_rejections_are_bounded_errors_over_stdio() {
+    let mut client = Client::new().await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    // 1. A malformed continuation token: a well-formed URI whose token is not
+    //    a well-formed cursor of this build.
+    let uri = format!(
+        "{catalog_uri}?cursor={}",
+        percent_encode_cursor_token("not-a-cursor")
+    );
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a malformed continuation cursor is INVALID_PARAMS",
+    );
+    assert!(
+        response["error"]["data"].get("malformed").is_some(),
+        "the malformed-cursor error names the typed path: {response}"
+    );
+
+    // 2. A duplicate `cursor` query key: a duplicate pair is not the exact
+    //    canonical form (a malformed URI, not a cursor problem).
+    let uri = format!("{catalog_uri}?cursor=abc&cursor=def");
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a duplicate cursor key is INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(uri),
+        "the malformed-URI error carries the offending URI: {response}"
+    );
+
+    // 3. A wrong-operation token: well-formed, but bound to another operation.
+    let token = hand_built_catalog_token("search", SNAPSHOT_ID, 0);
+    let uri = format!(
+        "{catalog_uri}?cursor={}",
+        percent_encode_cursor_token(&token)
+    );
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a wrong-operation cursor is INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["field"],
+        json!("operation"),
+        "the wrong-operation error names the bound field: {response}"
+    );
+
+    // 4. A wrong-snapshot token: well-formed, but bound to another snapshot.
+    let token = hand_built_catalog_token("catalog", "other-snapshot", 0);
+    let uri = format!(
+        "{catalog_uri}?cursor={}",
+        percent_encode_cursor_token(&token)
+    );
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a wrong-snapshot cursor is INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["field"],
+        json!("snapshot"),
+        "the wrong-snapshot error names the bound field: {response}"
+    );
+
+    // 5. A foreign-snapshot URI: the snapshot binding is checked before any
+    //    cursor parsing, so it is a snapshot mismatch, never a cursor problem.
+    let uri = "rust-docs://snapshots/other-snapshot/commands".to_string();
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a foreign-snapshot URI is INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(uri),
+        "the foreign-snapshot error carries the offending URI: {response}"
+    );
+
+    // 6. An over-cap URI: over the 4096-byte identifier cap, the boundary
+    //    rejects it before the URI is parsed or echoed in full.
+    let big = "A".repeat(MAX_IDENTIFIER_BYTES);
+    let uri = format!("{catalog_uri}?cursor={big}");
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "an over-cap command-catalog URI is INVALID_PARAMS",
+    );
+
+    // The session is still healthy: a valid page reads after every rejection.
+    let response = client.read_resource(&catalog_uri).await;
+    assert_eq!(
+        response.get("error"),
+        None,
+        "a valid command-catalog page still reads after the rejections: {response}"
+    );
+    let bytes = serialized_frame_bytes(&response);
+    assert!(
+        bytes <= MAX_RESPONSE_BYTES,
+        "the valid page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {bytes} bytes"
+    );
+
+    client.close_and_wait_clean().await;
+}
