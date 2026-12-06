@@ -15,9 +15,10 @@
 //!
 //! The index is pure and total: `build` and `search` make no network call, no I/O,
 //! no `unsafe`; they never panic on any corpus (including empty). Determinism
-//! (AC2) is enforced structurally — postings and all lookup maps are `BTreeMap`s,
-//! and identical-score ties are broken by the section id string, never by
-//! iteration order.
+//! (AC2) is enforced structurally — postings and the ranking lookup maps are
+//! `BTreeMap`s (the `id_index` hash map added in issue #193 is never
+//! iterated), and identical-score ties are broken by the section id string,
+//! never by iteration order.
 //!
 //! **Out of scope for [034]** (later M3 work, deliberately *not* built here):
 //! exact-code/name/lint boosts and the alias map ([035]), source filtering
@@ -25,7 +26,7 @@
 //! ([036]), and the command catalog ([039]+). The index produces the ranked
 //! identities those consumers refine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use thiserror::Error;
 
@@ -647,6 +648,9 @@ fn empty_result_next_steps() -> Vec<&'static str> {
 /// - `postings` — a `token -> BTreeMap<doc_index, term_frequency>` inverted
 ///   index. `BTreeMap` guarantees deterministic iteration, which is what makes
 ///   the ranking reproducible.
+/// - `id_index` — a `SectionId -> doc_index` hash map for the O(1)
+///   [`SectionIndex::get`] resolution (issue #193); it is never iterated, so
+///   it cannot affect the deterministic ranking.
 ///
 /// `n_docs` and `avg_doc_len` are the corpus-wide statistics BM25 needs;
 /// `doc_lens` is the per-document (length-normalized) term count.
@@ -657,6 +661,7 @@ fn empty_result_next_steps() -> Vec<&'static str> {
 #[derive(Debug)]
 pub struct SectionIndex {
     sections: Vec<Section>,
+    id_index: HashMap<SectionId, usize>,
     postings: BTreeMap<String, BTreeMap<usize, usize>>,
     n_docs: usize,
     avg_doc_len: f64,
@@ -742,15 +747,24 @@ impl SectionIndex {
         #[cfg(test)]
         BUILD_COUNT.with(|c| c.set(c.get() + 1));
         // One pass over the sections: per-document term frequencies feed the
-        // inverted `postings` and the per-document token counts feed length
-        // normalization. `BTreeMap` throughout keeps every iteration ordered,
-        // so the index is independent of `HashMap`/insertion order.
+        // inverted `postings`, the per-document token counts feed length
+        // normalization, and each section's id feeds `id_index` (issue #193).
+        // The `BTreeMap`s keep every ranking iteration ordered, so the ranking
+        // is independent of `HashMap`/insertion order.
         let n_docs = sections.len();
         let mut postings: BTreeMap<String, BTreeMap<usize, usize>> = BTreeMap::new();
+        // issue #193: the id -> position map behind the O(1) `get` lookup.
+        // `SectionId` is unique per the model invariant, so entries cannot
+        // collide; `or_insert` keeps the first occurrence regardless, which
+        // matches the previous `.iter().find()` resolution exactly.
+        let mut id_index: HashMap<SectionId, usize> = HashMap::with_capacity(n_docs);
         let mut doc_lens: Vec<usize> = Vec::with_capacity(n_docs);
         let mut total_tokens: u64 = 0;
 
         for (doc, section) in sections.iter().enumerate() {
+            // issue #193: record this section's id -> position mapping.
+            id_index.entry(section.id.clone()).or_insert(doc);
+
             // The section's indexable text: body plus the structured fields a
             // query plausibly names (guideline codes, command keys, lint ids,
             // qualifications) and the heading/title breadcrumb. All are folded
@@ -783,6 +797,7 @@ impl SectionIndex {
 
         SectionIndex {
             sections: sections.to_vec(),
+            id_index,
             postings,
             n_docs,
             avg_doc_len,
@@ -933,11 +948,13 @@ impl SectionIndex {
     /// This is the resolution primitive the [036] section read
     /// (`crate::reads::get_section`) builds on: a hit is a section the server
     /// can return in full, and a miss is the read's `UnknownSection` error. It
-    /// scans the index's section store — the index already holds every section,
-    /// so no manifest re-scan or re-parse is needed. Total: it never panics on a
-    /// malformed or oversized ID, returning `None` instead.
+    /// looks the id up in the `id_index` hash map built at construction
+    /// (issue #193: O(1) instead of the former linear scan) — the index
+    /// already holds every section, so no manifest re-scan or re-parse is
+    /// needed. Total: it never panics on a malformed or oversized ID,
+    /// returning `None` instead.
     pub fn get(&self, id: &SectionId) -> Option<&Section> {
-        self.sections.iter().find(|section| &section.id == id)
+        self.id_index.get(id).map(|&doc| &self.sections[doc])
     }
 
     /// Rank the sections that contain any token of `query` within a single
