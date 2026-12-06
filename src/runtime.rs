@@ -45,16 +45,11 @@
 //! calls with the same two paths return equal results — the selection is a pure
 //! function of `(data_dir, bundle)`.
 //!
-//! It does **not** rebuild the search index (`[034]`/M3) and does **not** wire
-//! into `serve`/`status` (M4); it only *selects* the snapshot.
-//
-// Like `crate::corpus` and `crate::model`, these public items are not yet
-// reached from within the crate: the runtime selection is wired into `serve`
-// and `status` by M4. The allow is scoped to this module and lifted the moment
-// a consumer is written, mirroring the precedent in `crate::corpus`.
-#![allow(dead_code)]
+//! It does **not** rebuild the search index (`[034]`/M3); the `serve`/`status`
+//! wiring (M4) is done by its callers — it only *selects* the snapshot.
 
 use std::fmt;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -81,6 +76,12 @@ pub enum SnapshotSource {
     /// [`load_snapshot`] fallback). The binary-shipped bundle is embedded via
     /// `include_str!` and has no on-disk path, so it is reported as
     /// [`SnapshotSource::Embedded`] instead.
+    ///
+    /// Only the `#[cfg(test)]` [`load_snapshot`] constructs this variant, so the
+    /// lib build never builds it; but the production `serve` path matches it
+    /// exhaustively to report provenance, so it cannot be `#[cfg(test)]` or
+    /// removed. A narrow allow keeps the model exhaustive without a blanket.
+    #[allow(dead_code)]
     Bundle {
         /// The on-disk path of the bundled snapshot.
         path: PathBuf,
@@ -227,6 +228,7 @@ impl std::error::Error for LoadError {
 /// identities this snapshot reports. The selection is a pure function of the two
 /// paths — it makes **no** network call and performs **no** write, so it never
 /// deletes or mutates the local corpus.
+#[cfg(test)]
 pub fn load_snapshot(data_dir: &Path, bundle: Option<&Path>) -> Result<RuntimeSnapshot, LoadError> {
     // Step 1: the latest *complete* local published snapshot is the preferred
     // source. A read, validation, or *completeness* failure records a short
@@ -306,6 +308,7 @@ fn load_local(data_dir: &Path) -> Result<SnapshotManifest, LoadError> {
 /// The bundled snapshot is the same compact-JSON format as a published snapshot,
 /// so the same gates apply (see [`load_validated_json`]). The bundle is only
 /// *read*, so a corrupt or absent bundle never mutates the local corpus.
+#[cfg(test)]
 fn load_bundle(path: &Path) -> Result<SnapshotManifest, LoadError> {
     let bytes = fs::read(path).map_err(|cause| {
         LoadError::source(

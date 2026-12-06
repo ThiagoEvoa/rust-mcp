@@ -47,13 +47,11 @@ pub enum AppError {
 
     /// The MCP stdio runtime could not start.
     ///
-    /// The runtime itself is wired in a later milestone (M4); the variant exists
-    /// now so that *any* future start failure surfaces as an actionable message
-    /// rather than an unwrap/panic on external input. It carries the typed cause
-    /// in `source` so the failure's full chain survives `AppError::source()` once
-    /// M4 wires it — a bare `String` would flatten any cause into text and lose
-    /// that chain, unlike the `Io` variant. Build it with
-    /// [`AppError::runtime_start`].
+    /// Any start failure surfaces as an actionable message rather than an
+    /// unwrap/panic on external input. It carries the typed cause in `source` so
+    /// the failure's full chain survives `AppError::source()` — a bare `String`
+    /// would flatten any cause into text and lose that chain, unlike the `Io`
+    /// variant. Build it with [`AppError::runtime_start`].
     #[error("mcp runtime failed to start: {message}")]
     RuntimeStart {
         /// Short, human description of the start failure.

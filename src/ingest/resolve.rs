@@ -51,11 +51,9 @@
 //! **document-identity normalization** a *discovered link* needs before it can be
 //! fetched, namely resolving a relative reference against its page, normalizing
 //! (`../` collapse) the result, and preserving the original requested reference and
-//! anchor for attribution. A future extraction stage (`[012]+`) is expected to
-//! call [`resolve_document`] on links it discovers, then hand the resulting
-//! `canonical_url` to the gated fetcher; at that point both halves compose
-//! end-to-end. Until then this module carries a transitional `#[allow(dead_code)]`
-//! on each unwired item, mirroring the precedent in [`crate::ingest::fetch`].
+//! anchor for attribution. Extraction callers such as [`crate::ingest::books`]
+//! call [`resolve_document`] on the links they discover, then hand the resulting
+//! `canonical_url` to the gated fetcher.
 
 use crate::registry::{RegistryError, ResolvedEntry, resolve_url};
 use reqwest::Url;
@@ -69,7 +67,6 @@ use reqwest::Url;
 /// off-boundary path, or an off-boundary *lookalike* prefix). `OutOfBoundary`
 /// wraps the registry's [`RegistryError`] verbatim so the downstream caller gets
 /// the registry's precise classification.
-#[allow(dead_code)] // transitional: first consumer is the [012]+ extraction pipeline
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
     /// The reference could not be joined into a URL at all (not parseable as an
@@ -142,7 +139,6 @@ impl std::error::Error for ResolveError {
 /// can derive a section's `canonical_url` (the
 /// [`ResolvedDocument::canonical_url`] field) and its anchor from this without
 /// re-deriving them.
-#[allow(dead_code)] // transitional: first consumer is the [012]+ extraction pipeline
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDocument {
     /// The reference exactly as the source named it (relative or absolute, with
@@ -181,7 +177,6 @@ pub struct ResolvedDocument {
 /// alongside the normalized URL, so a "requested vs final" distinction and a
 /// section's "canonical URL including original anchor" are both recoverable
 /// (`plan.md` §5/§6).
-#[allow(dead_code)] // transitional: first consumer is the [012]+ extraction pipeline
 pub fn resolve_document(reference: &str, base: &Url) -> Result<ResolvedDocument, ResolveError> {
     // RFC 3986 resolution: a relative reference joins against `base`; an absolute
     // reference is parsed on its own. `Url::join` does exactly this and normalizes

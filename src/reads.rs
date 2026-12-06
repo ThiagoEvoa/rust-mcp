@@ -40,13 +40,6 @@
 //! snapshot and reuse it; these reads build it per call so the *contract* stays
 //! self-contained (the hot-path caching is the wiring task's concern).
 
-// The module is the transitional read seam: its items are exercised by the tests
-// below but are not yet reachable from `main`/`lib`'s public API, which the
-// `get_section` / `get_api_checklist` handlers land (`[048]+`). Until then the
-// whole module is `#[allow(dead_code)]`-covered, mirroring the precedent in
-// `crate::search` (`SearchError`, `SectionIndex`).
-#![allow(dead_code)]
-
 use crate::model::{
     ChecklistEntry, SchemaVersion, Section, SectionId, SnapshotId, SnapshotManifest, Source,
     SourceId,
@@ -61,9 +54,7 @@ use thiserror::Error;
 /// message carries the offending value so the caller can correct or report it
 /// from the error alone (`plan.md` §6: "Unknown categories, malformed IDs, and
 /// unsupported source values produce clear validation errors"). Every variant is
-/// exercised by the tests below; the whole module stays `#[allow(dead_code)]`
-/// -covered until the `get_section` / `get_api_checklist` handlers land
-/// (`[048]+`).
+/// exercised by the tests below.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReadError {
     /// A requested `section_id` resolves to no section in the active snapshot.
@@ -177,6 +168,7 @@ pub struct ChecklistRead {
 /// source is absent (only reachable for a hand-built, unvalidated snapshot), the
 /// freshness is the honest *unknown* verdict — `stale: None` with no
 /// `last_checked` — rather than a guessed one.
+#[cfg(test)]
 pub fn get_section(
     manifest: &SnapshotManifest,
     section_id: &SectionId,
@@ -254,6 +246,7 @@ pub fn get_section_indexed(
 ///
 /// An omitted category (`None`) is "all categories", so an empty checklist is a
 /// valid empty result — not an error.
+#[cfg(test)]
 pub fn get_api_checklist(
     manifest: &SnapshotManifest,
     category: Option<&str>,

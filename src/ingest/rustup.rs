@@ -51,11 +51,6 @@
 //! and `discover_inventory` runs over loopback navigation, so the whole stage is
 //! exercisable offline.
 
-// Transitional: these functions are the `[020]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use crate::ingest::fetch::Fetched;
 use crate::ingest::section::{SplitConfig, SplitError, split_article};
 use crate::model::{SchemaError, Section, SourceId};
@@ -69,11 +64,6 @@ pub const SOURCE: &str = "rustup";
 /// when a page's own heading cannot supply one. Distinct from the rustc Book's
 /// `"The rustc Book"` — see the module's provenance note.
 pub const DOC_TITLE: &str = "The rustup Book";
-
-/// The entry URL of the rustup Book — the collection the discovery stage books
-/// from the site's navigation. The rustup Book lives on `rust-lang.github.io`,
-/// a *different host* from the rustc Book's `doc.rust-lang.org`.
-pub const BOOK_URL: &str = "https://rust-lang.github.io/rustup/";
 
 /// A typed, non-panicking failure from ingesting a rustup Book chapter.
 ///

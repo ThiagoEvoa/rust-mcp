@@ -65,7 +65,6 @@ use std::time::Duration;
 /// `user_agent` self-identifies the client. The defaults are conservative
 /// upstream-courtesy values a caller can override per source.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub struct FetchPolicy {
     /// A total wall-clock deadline for a whole transfer (connect + read).
     pub request_timeout: Duration,
@@ -83,6 +82,11 @@ pub struct FetchPolicy {
     pub max_redirects: usize,
     /// The maximum number of in-flight transfers when several are fetched at once
     /// (see [`BoundClient::fetch_all`](struct.BoundClient.html#method.fetch_all)).
+    // Consumed only by test builds (the test-only `fetch_all` batch path and its
+    // tests); it remains part of `FetchPolicy`'s configuration surface, so it is
+    // kept with a narrow allow rather than `#[cfg(test)]`, which `Default` must
+    // still construct.
+    #[allow(dead_code)]
     pub max_concurrency: usize,
     /// The per-transfer body cap, in bytes. `None` means no cap.
     pub max_body_bytes: Option<usize>,
@@ -115,7 +119,6 @@ impl FetchPolicy {
     /// [`FetchPolicy::transient_backoff`] and capped at
     /// [`FetchPolicy::retry_after_max`]; borrowed once so the transfer loop can
     /// call it from `&self` without moving the policy.
-    #[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
     fn backoff_fn(&self) -> impl Fn(u32) -> Duration + '_ {
         let (base, cap) = (self.transient_backoff, self.retry_after_max);
         move |attempt| {
@@ -132,7 +135,6 @@ impl FetchPolicy {
 
 /// Whether an (intermediate or final) URL may be fetched, resolved against the
 /// source registry's host/path boundaries.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub(crate) trait UrlGate: Send + Sync {
     /// Classify `url`, returning the registry's reason when it is refused.
     fn allow(&self, url: &Url) -> Result<(), RegistryError>;
@@ -147,7 +149,6 @@ pub(crate) trait UrlGate: Send + Sync {
 /// falls within that host's declared boundary). This is the seam that wires the
 /// `registry` ([009]) into the fetcher ([010]): every hop a transfer takes is
 /// checked here, so an arbitrary source and an escaping redirect are refused.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub(crate) struct RegistryGate;
 
 impl UrlGate for RegistryGate {
@@ -178,9 +179,10 @@ impl UrlGate for RegistryGate {
 /// exercising the *gated* walk and its redirect handling. A redirect to any
 /// non-loopback host is therefore refused — the same rejection the registry-
 /// backed gate gives for a foreign host, here driven offline.
-#[allow(dead_code)] // transitional: reachable once the sync pipeline consults the gate
+#[cfg(test)]
 pub(crate) struct LoopbackGate;
 
+#[cfg(test)]
 impl UrlGate for LoopbackGate {
     fn allow(&self, url: &Url) -> Result<(), RegistryError> {
         // `host_str()/scheme()` are stable, MSRV-safe accessors; the loopback
@@ -211,7 +213,6 @@ impl UrlGate for LoopbackGate {
 /// `FetchError::Oversized` (the cap is all-or-nothing — see
 /// [`FetchError::Oversized`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub struct Fetched {
     /// The `Url` the caller requested (the transfer's start).
     pub requested: Url,
@@ -244,7 +245,6 @@ pub struct Fetched {
 /// posture of task [004], applied to the fetch layer. The sync pipeline ([011]+)
 /// maps these onto the crate's typed-error layer when it consumes this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub enum FetchError {
     /// No URL passed the [`UrlGate`] (a foreign host, an off-boundary path, or a
     /// redirect that escapes it), with the registry's reason.
@@ -392,18 +392,12 @@ impl std::error::Error for FetchError {}
 /// Reuse one client across a whole sync: the underlying connection pool and TLS
 /// session cache are amortized.
 #[derive(Clone)]
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 pub struct BoundClient {
     client: reqwest::Client,
     policy: FetchPolicy,
     gate: Arc<dyn UrlGate>,
 }
 
-// Every method on `BoundClient` is transitional (no in-crate caller yet): the
-// [011] sync pipeline is the first consumer, so they are dead until it lands.
-// Scoped to the `impl` rather than module-wide so a *newly* added item is still
-// surfaced by the dead-code check.
-#[allow(dead_code)]
 impl BoundClient {
     /// Build a production fetcher whose boundary is the source registry.
     ///
@@ -425,6 +419,7 @@ impl BoundClient {
     /// the source boundary, so the offline acceptance tests substitute a loopback
     /// gate to point a transfer at a [`FixtureServer`] (see the `http_fixture`
     /// test module) instead of an external host.
+    #[cfg(test)]
     pub(crate) fn with_gate(
         policy: FetchPolicy,
         gate: Arc<dyn UrlGate>,
@@ -434,16 +429,6 @@ impl BoundClient {
             policy,
             gate,
         })
-    }
-
-    /// The registry gate, for callers that want to check a URL before fetching.
-    pub fn gate(&self) -> &dyn UrlGate {
-        self.gate.as_ref()
-    }
-
-    /// The policy this client enforces.
-    pub fn policy(&self) -> &FetchPolicy {
-        &self.policy
     }
 
     /// Fetch one URL within the boundary, capped by the policy's
@@ -471,6 +456,7 @@ impl BoundClient {
 
     /// Fetch several URLs, at most [`FetchPolicy::max_concurrency`] in flight at
     /// a time, via a tokio `Semaphore`, preserving input order.
+    #[cfg(test)]
     pub async fn fetch_all(
         &self,
         urls: &[Url],
@@ -655,7 +641,6 @@ impl BoundClient {
 /// reproducible and MSRV-1.88-safe. Redirects are disabled (`Policy::none()`) so
 /// the caller owns the bounded, gated walk; there is no `reqwest`-managed retry
 /// because ours honors a capped `Retry-After` the built-in one does not.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 fn build_client(policy: &FetchPolicy) -> Result<reqwest::Client, FetchError> {
     let mut builder: ClientBuilder = reqwest::Client::builder()
         .timeout(policy.request_timeout)
@@ -671,7 +656,6 @@ fn build_client(policy: &FetchPolicy) -> Result<reqwest::Client, FetchError> {
 }
 
 /// Join a 3xx's `Location` header against the URL that produced it.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 fn resolve_location(resp: &reqwest::Response, current: &Url) -> Result<Url, FetchError> {
     let location = resp
         .headers()
@@ -694,7 +678,6 @@ fn resolve_location(resp: &reqwest::Response, current: &Url) -> Result<Url, Fetc
 /// non-numeric value) is *not* parsed, so the caller falls back to the policy's
 /// exponential transient backoff rather than retrying immediately: a stale
 /// upstream date is a freshness concern for `[008]`, not a pacing one.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get("retry-after")
@@ -705,7 +688,6 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// Whether a transport error is worth a retry (a transient connection/IO
 /// failure as opposed to a permanent one like an unresolvable host).
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 fn is_retryable_transport(err: &reqwest::Error) -> bool {
     // `is_request()` is treated as transient on purpose: a request-shape error
     // (a malformed or oversize request) is usually recoverable by re-sending.
@@ -719,7 +701,6 @@ fn is_retryable_transport(err: &reqwest::Error) -> bool {
 // capping the body and preserving the select metadata headers.
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 async fn read_capped(
     resp: reqwest::Response,
     cap_override: Option<usize>,
@@ -768,7 +749,6 @@ async fn read_capped(
 /// Read an HTTP header by its well-known (case-insensitive) name, as
 /// `Option<String>`. A `char::WHITESPACE`-free literal is a syntactic
 /// `HeaderName` so this never allocates a `HeaderName` per call.
-#[allow(dead_code)] // transitional: wired in by the [011] sync pipeline
 fn opt_header(headers: &reqwest::header::HeaderMap, name: &'static str) -> Option<String> {
     headers
         .get(name)

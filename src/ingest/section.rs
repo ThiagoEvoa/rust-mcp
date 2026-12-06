@@ -26,8 +26,6 @@
 //! targets, so a link is never a failure (it is preserved or dropped by
 //! `resolve_citation`, never refused — #146).
 
-#![allow(dead_code)] // transitional: first consumer is the [015]/[016] ingestion orchestration
-
 use crate::ingest::html::{ArticleSection, ExtractionError, split_article_sections};
 use crate::model::{Continuation, SchemaError, Section, SectionBuilder, SectionId, SourceId};
 use reqwest::Url;

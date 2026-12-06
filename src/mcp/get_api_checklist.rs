@@ -51,11 +51,8 @@
 //! cursor-bound page, the [048] request/response schemas and
 //! [`crate::mcp::protocol_error::ProtocolError`] mapping.
 //!
-//! The [048] `ServerHandler` seam wires this in a later task, following the same
-//! transitional pattern as `list_sources` / `search_docs` / `get_section`: the
-//! tool logic and its `CallToolResult` assembly live here; the handler consumes
-//! them once it is ready. The module is therefore marked `#![allow(dead_code)]`
-//! while the seam is transitional.
+//! The [048] `ServerHandler` dispatch consumes this module: the tool logic and
+//! its `CallToolResult` assembly live here; the handler calls them on dispatch.
 //!
 //! # Design decisions
 //!
@@ -85,9 +82,9 @@
 //!   empty page — the [037] single source of truth, so the tool and the
 //!   pagination layer cannot disagree.
 
-#![allow(dead_code)]
-
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
+#[cfg(test)]
+use rmcp::model::Tool;
+use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::error::AppError;
 use crate::mcp::protocol_error::{ErrorClass, ProtocolError};
@@ -106,6 +103,7 @@ pub const TOOL_NAME: &str = "get_api_checklist";
 /// The [`rmcp::model::Tool`] for `get_api_checklist`, built from the [048]
 /// `GetApiChecklistRequest` / `GetApiChecklistResponse` types so its input/output
 /// JSON schemas agree with those types.
+#[cfg(test)]
 pub fn get_api_checklist_tool() -> Tool {
     crate::mcp::schema::get_api_checklist_tool()
 }
@@ -335,6 +333,7 @@ pub fn checklist_indexed(
 /// Resolve a `get_api_checklist` request to its [048] response, building the
 /// in-memory index per call so the contract stays self-contained. A long-running
 /// server reuses one index through [`checklist_indexed`] instead (issue #175).
+#[cfg(test)]
 pub fn checklist(
     manifest: &SnapshotManifest,
     request: &GetApiChecklistRequest,

@@ -72,11 +72,6 @@
 //! and `discover_inventory` runs over loopback navigation, so the whole stage is
 //! exercisable offline.
 
-// Transitional: these functions are the `[023]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use crate::ingest::fetch::Fetched;
 use crate::ingest::section::{SplitConfig, SplitError, split_article};
 use crate::model::{SchemaError, Section, SourceId};
@@ -91,10 +86,6 @@ pub const SOURCE: &str = "clippy";
 /// per-lint titles — the Clippy Book documents *how to use and configure*
 /// Clippy, not individual lints.
 pub const DOC_TITLE: &str = "The Clippy Book";
-
-/// The entry URL of the Clippy Book — the collection the discovery stage books
-/// from the site's navigation. The Clippy Book lives on `doc.rust-lang.org`.
-pub const BOOK_URL: &str = "https://doc.rust-lang.org/clippy/";
 
 /// A typed, non-panicking failure from ingesting a Clippy Book chapter.
 ///

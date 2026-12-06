@@ -1,5 +1,3 @@
-#![allow(dead_code)] // transitional: first consumer is the [013]+ extraction stage
-
 //! Book navigation discovery and document-inventory comparison (task `[012]`, issue #12).
 //!
 //! Answers the two acceptance criteria of issue #12, proven with fully offline
@@ -619,6 +617,7 @@ pub struct InventoryDiff {
 impl InventoryDiff {
     /// The warnings this diff folds into [`crate::model::ValidationSummary`], one
     /// per removed / unavailable document, each naming the document.
+    #[cfg(test)]
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::with_capacity(self.removed.len() + self.unavailable.len());
         for r in &self.removed {
@@ -632,6 +631,7 @@ impl InventoryDiff {
 
     /// Whether discovery matched its expected set exactly (nothing added, removed,
     /// or unavailable).
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty() && self.unavailable.is_empty()
     }

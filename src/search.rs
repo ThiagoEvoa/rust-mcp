@@ -341,7 +341,6 @@ impl Hit {
 /// [`SearchError::UnsupportedSource`] messages so a mistyped source names the
 /// valid alternatives. Guarded by `supported_sources_match_registry` so it can
 /// never drift from the [`SourceCollection`] registry.
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([037])
 const SUPPORTED_SOURCES: &str =
     "api-guidelines, style-guide, cargo, rustc, rustup, rustfmt, clippy, rustdoc";
 
@@ -354,7 +353,6 @@ const SUPPORTED_SOURCES: &str =
 /// "Source filters, … unknown IDs, invalid cursors, and oversized inputs behave
 /// predictably."
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([037])
 pub enum SearchError {
     /// The requested source value is not one of the eight canonical source ids
     /// (`api-guidelines`, `style-guide`, `cargo`, `rustc`, `rustup`, `rustfmt`,
@@ -414,10 +412,8 @@ pub enum SearchError {
 /// The set is a `BTreeSet` so membership and iteration are deterministic (AC2),
 /// and duplicate ids collapse to one restriction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([037])
 pub struct SourceFilter(Option<BTreeSet<&'static str>>);
 
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([037])
 impl SourceFilter {
     /// No restriction — search every source (`plan.md` §6 "omission searches all
     /// sources"). The default for the omitted `source` parameter.
@@ -441,6 +437,7 @@ impl SourceFilter {
     /// [`SearchError::UnsupportedSource`] *before* a filter is returned. An
     /// empty iterable yields [`all`](Self::all) — the natural reading of "no
     /// sources named" — rather than a vacuous "no sources" filter.
+    #[cfg(test)]
     pub fn sources(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, SearchError> {
         let mut set = BTreeSet::new();
         for id in ids {
@@ -462,6 +459,7 @@ impl SourceFilter {
     /// Whether this filter restricts to a *subset* of sources.
     ///
     /// `false` means [`all`](Self::all): every source is searched.
+    #[cfg(test)]
     pub fn is_all(&self) -> bool {
         self.0.is_none()
     }
@@ -486,7 +484,6 @@ impl SourceFilter {
 /// registry (`plan.md` §2/§6): no aliasing or case-folding, so a value like
 /// `cargo-book` or `CARGO` is *not* silently accepted — it is an
 /// [`UnsupportedSource`](SearchError::UnsupportedSource).
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([037])
 fn resolve_source(id: &str) -> Result<&'static str, SearchError> {
     SourceCollection::ALL
         .iter()
@@ -532,13 +529,11 @@ fn resolve_source(id: &str) -> Result<&'static str, SearchError> {
 /// [037] `paginate_items` clamp. The query is held as an owned `String` so the
 /// validated value outlives the `&str` it was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([048]+)
 pub struct SearchRequest {
     query: String,
     limit: usize,
 }
 
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([048]+)
 impl SearchRequest {
     /// Build a request for `query` with the default hit limit
     /// ([`DEFAULT_HIT_LIMIT`], five).
@@ -546,6 +541,7 @@ impl SearchRequest {
     /// Fails with [`SearchError::BlankQuery`] for a blank or whitespace-only
     /// query and [`SearchError::QueryTooLarge`] for one over `MAX_QUERY_BYTES`
     /// UTF-8 bytes — a clear, typed error, never a silent empty result.
+    #[cfg(test)]
     pub fn new(query: impl AsRef<str>) -> Result<Self, SearchError> {
         Self::with_limit(query, None)
     }
@@ -594,7 +590,6 @@ impl SearchRequest {
 /// sections, `next_steps` is empty even if the count limit returned fewer than
 /// the match count.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([048]+)
 pub struct SearchResult {
     /// The ranked hits, bounded by the request's limit.
     pub hits: Vec<Hit>,
@@ -632,7 +627,6 @@ fn validate_query(query: &str) -> Result<(), SearchError> {
 /// fabricated section, or invents content: an empty result is *helpful* without
 /// being *fabricated* (`plan.md` §6 "Empty results are a successful search with
 /// zero hits"; §11 "…behave predictably").
-#[allow(dead_code)] // transitional: unwired until the search_docs handler ([048]+)
 fn empty_result_next_steps() -> Vec<&'static str> {
     vec![
         "No documentation matched this query in the current snapshot.",
@@ -658,10 +652,8 @@ fn empty_result_next_steps() -> Vec<&'static str> {
 /// `doc_lens` is the per-document (length-normalized) term count.
 ///
 /// Task [036] wires the section read through [`SectionIndex::get`], which
-/// resolves a server-issued [`SectionId`] to its full [`Section`] record. The
-/// `#[allow(dead_code)]` remains for the BM25 ranking path, which stays unwired
-/// until `search_docs` lands ([037]); it is lifted as each consumer is wired in.
-#[allow(dead_code)] // transitional: ranking unwired until [037]; `get` wired by [036]
+/// resolves a server-issued [`SectionId`] to its full [`Section`] record; the
+/// BM25 ranking path in this module serves `search_docs` ([037]).
 #[derive(Debug)]
 pub struct SectionIndex {
     sections: Vec<Section>,
@@ -717,7 +709,6 @@ impl SectionIndex {
     }
 }
 
-#[allow(dead_code)] // transitional: unwired until [036]/[037]
 impl SectionIndex {
     /// Build the index over every section of `manifest`, tokenized through the
     /// [033] [`tokenize`] API.
@@ -802,6 +793,7 @@ impl SectionIndex {
     }
 
     /// The number of sections the index covers (AC1: "every loaded source").
+    #[cfg(test)]
     pub fn doc_count(&self) -> usize {
         self.n_docs
     }
@@ -959,6 +951,7 @@ impl SectionIndex {
     /// `plan.md` §6 "unsupported source values produce clear validation
     /// errors"), **not** a silent empty result. A valid source that matches no
     /// section returns `Ok` of an empty `Vec` (a successful zero-hit search).
+    #[cfg(test)]
     pub fn search_source(&self, query: &str, source: &str) -> Result<Vec<Hit>, SearchError> {
         let filter = SourceFilter::source(source)?;
         Ok(self.search_in(query, &filter))
@@ -973,6 +966,7 @@ impl SectionIndex {
     /// searches all sources"). The request is already validated at construction,
     /// so a blank or oversized query never reaches here: it failed at
     /// [`SearchRequest::new`] / [`SearchRequest::with_limit`].
+    #[cfg(test)]
     pub fn run(&self, request: &SearchRequest) -> SearchResult {
         self.run_in(request, &SourceFilter::all())
     }

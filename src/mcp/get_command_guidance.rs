@@ -46,11 +46,8 @@
 //!   (structured content + human-readable text) and enforces the cap;
 //! * [`render_text`] — the compact text summary that rides the content block.
 //!
-//! The [048] `ServerHandler` seam wires this in a later task, following the
-//! same transitional pattern as the siblings: the tool logic and its
-//! `CallToolResult` assembly live here; the handler consumes them once it is
-//! ready. The module is therefore marked `#![allow(dead_code)]` while the seam
-//! is transitional.
+//! The [048] `ServerHandler` dispatch consumes this module: the tool logic and
+//! its `CallToolResult` assembly live here; the handler calls them on dispatch.
 //!
 //! # Design decisions
 //!
@@ -93,9 +90,9 @@
 //! scans this file's source for the forbidden primitives to keep that guarantee
 //! honest.
 
-#![allow(dead_code)]
-
-use rmcp::model::{CallToolResult, ContentBlock, Tool};
+#[cfg(test)]
+use rmcp::model::Tool;
+use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::commands::{CommandCatalog, CommandGuidanceError, command_guidance_indexed};
 use crate::error::AppError;
@@ -120,6 +117,7 @@ pub const TOOL_NAME: &str = "get_command_guidance";
 /// `GetCommandGuidanceRequest` / `GetCommandGuidanceResponse` types so its input /
 /// output JSON schemas agree with those types. Delegates to the [048] builder so
 /// the advertised schema and the serialising type cannot drift.
+#[cfg(test)]
 pub fn get_command_guidance_tool() -> Tool {
     crate::mcp::schema::get_command_guidance_tool()
 }
@@ -371,6 +369,7 @@ pub fn get_command_guidance_indexed(
 /// in-memory index per call so the contract stays self-contained. A long-running
 /// server reuses one index through [`get_command_guidance_indexed`] instead
 /// (issue #175).
+#[cfg(test)]
 pub fn get_command_guidance(
     catalog: &CommandCatalog,
     manifest: &SnapshotManifest,

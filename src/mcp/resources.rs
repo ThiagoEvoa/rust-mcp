@@ -73,32 +73,19 @@
 //! so a discovered resource is always readable — issue #172) for
 //! [`rmcp::ServerHandler::list_resources`], the [`catalog_resource_view`] core
 //! read, a [`render_catalog`] text summary, and the cap-bounded
-//! [`catalog_resource_result`] assembly. The [048] `ServerHandler` seam wires
-//! these in a later task, following the same transitional pattern as the tools:
-//! the resource logic and its assembly live here; the handler consumes them once
-//! it is ready. The module is therefore marked `#![allow(dead_code)]` while the
-//! seam is transitional.
+//! [`catalog_resource_result`] assembly. The wired [048] `ServerHandler`
+//! dispatch consumes them when a client lists or reads the catalog resource.
 
-// This module exposes the catalog/command-catalog resource logic (view
-// construction, URI building, rendering, and cap-bounded assembly). It is the
-// API surface the `crate::mcp` handler dispatch calls when a client lists or
-// reads the catalog resource. The core paths (the catalog view and its result,
-// and the section-resource read) are now consumed by that dispatch, but the
-// transitional `catalog_resource`/`section_resource_result` wrappers and the
-// test-only inventory helpers stay un-reached from the non-test build, which
-// would trip `dead_code`; the module therefore keeps `#![allow(dead_code)]`
-// until those wrappers are retired.
-
-#![allow(dead_code)]
-
-use rmcp::model::{CallToolResult, ContentBlock, Resource};
+use rmcp::model::Resource;
+#[cfg(test)]
+use rmcp::model::{CallToolResult, ContentBlock};
 
 use crate::commands::{CommandCatalog, command_inventory};
 use crate::error::AppError;
 use crate::mcp::protocol_error::{ErrorClass, ProtocolError};
-use crate::mcp::schema::{
-    CatalogResourceView, CommandEntryView, SectionResourceView, SectionView, SourceStatusView,
-};
+#[cfg(test)]
+use crate::mcp::schema::SectionResourceView;
+use crate::mcp::schema::{CatalogResourceView, CommandEntryView, SectionView, SourceStatusView};
 use crate::model::{SectionId, SnapshotId, SnapshotManifest};
 use crate::pagination::{CursorError, MAX_RESPONSE_BYTES};
 use crate::provenance::{Instant, StaleThreshold};
@@ -116,16 +103,6 @@ use std::str::FromStr;
 
 /// The stable URI of the catalog resource a client discovers first.
 pub const CATALOG_URI: &str = "rust-docs://catalog";
-
-/// The `rust-docs://catalog` [`Resource`] — the advertised catalog entry point.
-///
-/// Delegates to the [048] [`crate::mcp::schema::catalog_resource`] builder so the
-/// advertised resource (its URI, name, title, description, and typed payload
-/// schema) and the [`CatalogResourceView`] that serialises the payload cannot
-/// drift.
-pub fn catalog_resource() -> Resource {
-    crate::mcp::schema::catalog_resource()
-}
 
 /// Build the concrete, readable [`Resource`] descriptor for a canonical section
 /// resource URI — the identity [`list_resources`](crate::mcp::DocsServer) advertises
@@ -212,12 +189,6 @@ pub enum SectionResourceError {
     /// version-aware contract for a newer peer — the same mapping `get_section`
     /// ([051]) uses, so a resource read and a tool read fail identically.
     UnknownSection { section_id: String },
-    /// A continuation cursor was malformed or does not match this discovery call.
-    /// Delegates to the [037] [`CursorError`] mapping (`INVALID_PARAMS`); this is
-    /// the [054] F-054-1 fix — the section-resource path surfaces a cursor error
-    /// as a typed `INVALID_PARAMS` through [`impl ProtocolError for CursorError`],
-    /// never the lossy [`cursor_to_app_error`] `INTERNAL_ERROR` route.
-    Cursor(CursorError),
 }
 
 impl fmt::Display for SectionResourceError {
@@ -239,7 +210,6 @@ impl fmt::Display for SectionResourceError {
                 "section '{section_id}' is not in this snapshot; list the available \
                  sections with `list_sources`, `search_docs`, or the catalog resource"
             ),
-            Self::Cursor(inner) => write!(f, "{inner}"),
         }
     }
 }
@@ -253,9 +223,6 @@ impl ProtocolError for SectionResourceError {
                 ErrorClass::InvalidParams
             }
             Self::UnknownSection { .. } => ErrorClass::ResourceNotFound,
-            // F-054-1: a cursor error is a typed INVALID_PARAMS through the
-            // contract, not a lossy INTERNAL_ERROR.
-            Self::Cursor(inner) => inner.error_class(),
         }
     }
 
@@ -270,7 +237,6 @@ impl ProtocolError for SectionResourceError {
             Self::UnknownSection { section_id } => {
                 Some(json!({ "section_id": section_id.clone() }))
             }
-            Self::Cursor(inner) => inner.data(),
         }
     }
 }
@@ -330,6 +296,7 @@ pub fn parse_section_resource_uri(
 ///
 /// `as_of` / `threshold` feed the [036] read's freshness verdict, passed through
 /// verbatim — the read never invents a freshness.
+#[cfg(test)]
 pub fn read_section_resource(
     manifest: &SnapshotManifest,
     uri: &str,
@@ -393,6 +360,7 @@ pub fn read_section_resource_indexed(
 /// Assemble the final `rmcp` [`CallToolResult`] for a section-resource read: a
 /// human-readable text block plus the structured [`SectionResourceView`]
 /// payload, with a defensive cap check mirroring the tool `result` assemblers.
+#[cfg(test)]
 pub fn section_resource_result(view: &SectionView) -> Result<CallToolResult, AppError> {
     let structured = serde_json::to_value(SectionResourceView {
         section: view.clone(),
@@ -436,6 +404,7 @@ pub fn section_resource_result(view: &SectionView) -> Result<CallToolResult, App
 /// Render a section-resource read as a concise, human-readable text block that
 /// agrees with the structured [`SectionResourceView`] payload: the section
 /// identity, its source, the canonical URL, the freshness verdict, and the body.
+#[cfg(test)]
 fn render_section_resource(view: &SectionView) -> String {
     let mut lines = Vec::with_capacity(8 + view.citations.len());
     lines.push(format!(
@@ -499,6 +468,7 @@ pub struct SectionResourceInventory {
 impl SectionResourceInventory {
     /// The complete serialized size of this page in bytes — the measurement AC2
     /// enforces: every page this seam produces is `<=` [`MAX_RESPONSE_BYTES`].
+    #[cfg(test)]
     pub fn serialized_bytes(&self) -> usize {
         section_resource_page_bytes(
             self.snapshot_id.as_str(),
@@ -506,11 +476,6 @@ impl SectionResourceInventory {
             self.truncated,
             self.next_cursor.as_deref(),
         )
-    }
-
-    /// Whether more section resources follow that this page did not return.
-    pub fn has_more(&self) -> bool {
-        self.truncated
     }
 }
 

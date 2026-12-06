@@ -24,11 +24,6 @@
 //! loopback [`FixtureServer`](crate::ingest::http_fixture::FixtureServer) and
 //! `ingest_checklist` is a pure parse, so the whole stage is exercisable offline.
 
-// Transitional: these functions are the `[015]` ingestion API, exercised by the
-// offline acceptance tests below; their first non-test consumer is the `[029]+`
-// sync pipeline that ingests the corpus end-to-end.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use crate::ingest::fetch::Fetched;

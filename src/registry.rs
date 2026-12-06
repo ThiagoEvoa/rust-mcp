@@ -27,8 +27,8 @@
 //!
 //! ## Scope of task [009]
 //!
-//! [009] owns the **fixed identity and path/host boundaries** — the registry a
-//! later task ([`crate::ingest`]'s `[010]`) consults to decide *what it is
+//! [009] owns the **fixed identity and path/host boundaries** — the registry
+//! [`crate::ingest`]'s `[010]` consults to decide *what it is
 //! allowed to fetch*, and `crate::corpus`'s loader (`[029]`-`[030]`) consults to
 //! validate a `Source`'s `id`. Per-collection *byte/entry download limits*
 //! (the "bounded" part of "bounded fetching") and *redirect resolution at fetch
@@ -38,19 +38,11 @@
 //!
 //! ## Consumers
 //!
-//! The public items are reached by the tests in this module and by the later
-//! M2 consumers (ingestion `[010]`, corpus loading `[029]`-`[030]`, and the MCP
-//! catalog surface `[048]`-`[059]`). Until those land, each still-unwired item
-//! carries its own `#[allow(dead_code)]` (see the per-item transitional notes
-//! below); each is lifted as its consumer is wired in.
-//!
-//! The allows are deliberately *item-scoped* rather than a single module-level
-//! `#![allow(dead_code)]`: that mirrors the precedent in [`crate::model`] and
-//! [`crate::provenance`], and — critically — any *future* unwired item added to
-//! this module re-appears in a dead-code check the moment it is written, instead
-//! of being masked by a blanket. Each transitional `#[allow(dead_code)]` comment
-//! names the task that wires it, so the last one to land can be removed cleanly.
+//! The public items are reached by the ingestion and corpus-loading tasks that
+//! consume this catalog (`[010]`, `[029]`-`[030]`) and by the MCP catalog
+//! surface (`[048]`-`[059]`).
 
+#[cfg(test)]
 use crate::model::{Source, SourceId};
 
 // ---------------------------------------------------------------------------
@@ -65,7 +57,6 @@ use crate::model::{Source, SourceId};
 /// `UnregisteredHost` / `OutsidePathBoundary` together *reject arbitrary
 /// sources* (a foreign host vs. an in-host-but-off-boundary path), while
 /// `UnregisteredSource` rejects a `Source` whose id is not one of the eight.
-#[allow(dead_code)] // transitional: unwired until [010]/[029]-[030]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryError {
     /// The input is not a parseable `http(s)` URL with a host and path
@@ -94,6 +85,12 @@ pub enum RegistryError {
         actual: &'static str,
     },
     /// A source id is not one of the eight approved collections.
+    //
+    // Constructed only by the `#[cfg(test)]` `resolve_source_id` / `resolve_source`
+    // seams below; production registry resolution never produces it. Scoped to
+    // test builds (with the `Display` arm) rather than kept as dead production
+    // surface.
+    #[cfg(test)]
     UnregisteredSource {
         /// The source id that was not registered.
         id: String,
@@ -116,6 +113,7 @@ impl std::fmt::Display for RegistryError {
                 f,
                 "redirect from source `{expected}` to source `{actual}` is outside the source boundary"
             ),
+            #[cfg(test)]
             Self::UnregisteredSource { id } => write!(
                 f,
                 "source id `{id}` is not one of the eight approved collections"
@@ -138,7 +136,6 @@ impl std::error::Error for RegistryError {}
 /// `id()` of every variant is URI-safe, so it always constructs a
 /// [`SourceId`]; the tests assert that invariant so a future id cannot drift
 /// into an invalid form.
-#[allow(dead_code)] // transitional: unwired until [010]/[029]-[030]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceCollection {
     /// `api-guidelines` — the Rust API Guidelines (`rust-lang.github.io/api-guidelines/`).
@@ -159,7 +156,6 @@ pub enum SourceCollection {
     Rustdoc,
 }
 
-#[allow(dead_code)] // transitional: these items are wired up by [010]/[029]-[030]
 impl SourceCollection {
     /// The eight approved collections, in `plan.md` §2 table order.
     ///
@@ -418,6 +414,7 @@ impl SourceCollection {
     /// catalog) exposes the disagreement through [`boundaries`]; this returns a
     /// single sensible default for callers that want one parser without
     /// iterating. It is the parser of the first boundary.
+    #[cfg(test)]
     pub fn primary_parser(&self) -> Parser {
         self.boundaries()
             .first()
@@ -435,6 +432,7 @@ impl SourceCollection {
     }
 
     /// Classify a [`SourceId`] as a registered collection or reject it.
+    #[cfg(test)]
     pub fn resolve_source_id(id: &SourceId) -> Result<SourceCollection, RegistryError> {
         Self::by_id(id.as_str()).ok_or_else(|| RegistryError::UnregisteredSource {
             id: id.as_str().to_string(),
@@ -444,6 +442,7 @@ impl SourceCollection {
     /// Classify a [`Source`]'s id as a registered collection, or reject the
     /// source. This is the corpus-loader seam (`[029]`-`[030]`): a `Source`
     /// with an unregistered id can never enter the corpus.
+    #[cfg(test)]
     pub fn resolve_source(source: &Source) -> Result<SourceCollection, RegistryError> {
         Self::resolve_source_id(&source.id)
     }
@@ -460,7 +459,6 @@ impl SourceCollection {
 /// prefix), and the *commit-file* strategy for rustfmt's "approved files only"
 /// rule (the path must route through a prefix, then a resolved commit segment,
 /// then end at one of a fixed set of file names).
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathBoundary {
     /// The path must *start with* this exact prefix.
@@ -489,7 +487,6 @@ pub enum PathBoundary {
 }
 
 /// The document format a boundary produces.
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocFormat {
     /// Rendered book HTML, discovered through book navigation.
@@ -506,7 +503,6 @@ pub enum DocFormat {
 /// `Rustfmt` → `ingest::rustfmt`, `Clippy` → `ingest::clippy`. Selecting a
 /// parser *per boundary* lets a single collection (e.g. `clippy`) route its
 /// book and its catalog to different adapters.
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Parser {
     /// Book navigation discovery + faithful Markdown extraction (`ingest::books`).
@@ -518,7 +514,6 @@ pub enum Parser {
 }
 
 /// What role a [`Boundary`] plays in its collection.
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BoundaryKind {
     /// The collection's normal entry host.
@@ -535,7 +530,6 @@ pub enum BoundaryKind {
 /// the matching `path` rule, the `format` the host serves, the `parser` that
 /// ingests it, and its `kind` (with `aliased_to` set only for an
 /// [`BoundaryKind::Alias`]).
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boundary {
     /// The exact host this boundary is confined to.
@@ -553,9 +547,9 @@ pub struct Boundary {
     pub aliased_to: Option<SourceCollection>,
 }
 
-#[allow(dead_code)] // transitional: unwired until [010]
 impl Boundary {
     /// Whether this boundary is an explicit source-specific alias.
+    #[cfg(test)]
     pub fn is_alias(&self) -> bool {
         self.kind == BoundaryKind::Alias
     }
@@ -566,7 +560,6 @@ impl Boundary {
 // ---------------------------------------------------------------------------
 
 /// A URL resolved against the registry to its owning collection and boundary.
-#[allow(dead_code)] // transitional: unwired until [010]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedEntry<'a> {
     /// The collection this URL belongs to.
@@ -583,7 +576,6 @@ pub struct ResolvedEntry<'a> {
 /// ingestion layer (`[010]`) consults so that *only* registered sources within
 /// their boundaries are ever fetched, and explicit aliases resolve to their
 /// canonical collection.
-#[allow(dead_code)] // transitional: unwired until [010]
 pub fn resolve_url(url: &str) -> Result<ResolvedEntry<'static>, RegistryError> {
     let parsed = split_url(url)?;
 
@@ -612,7 +604,6 @@ pub fn resolve_url(url: &str) -> Result<ResolvedEntry<'static>, RegistryError> {
 }
 
 /// Whether any registered boundary uses this host.
-#[allow(dead_code)] // transitional: unwired until [010]
 pub fn host_is_registered(host: &str) -> bool {
     SourceCollection::ALL
         .iter()
@@ -626,7 +617,6 @@ pub fn host_is_registered(host: &str) -> bool {
 
 /// A URL stripped to the two components the registry matches on: host and the
 /// path *before* any query string or fragment.
-#[allow(dead_code)] // transitional: reachable only via resolve_url until [010]
 struct ParsedUrl {
     host: String,
     path: String,
@@ -641,7 +631,6 @@ struct ParsedUrl {
 /// control character, or a host whose charset is not the safe
 /// `{alnum, '.', '-'}` set is [`RegistryError::MalformedUrl`] — this is what
 /// stops host-suffix tricks like `raw.githubusercontent.com.evil.ru`.
-#[allow(dead_code)] // transitional: reachable only via resolve_url until [010]
 fn split_url(url: &str) -> Result<ParsedUrl, RegistryError> {
     let rest = match url
         .strip_prefix("https://")
@@ -703,7 +692,6 @@ fn split_url(url: &str) -> Result<ParsedUrl, RegistryError> {
 }
 
 /// Whether a URL path satisfies a path boundary.
-#[allow(dead_code)] // transitional: reachable only via resolve_url until [010]
 fn matches_path(boundary: &PathBoundary, path: &str) -> bool {
     match boundary {
         PathBoundary::Prefix(prefix) => path.starts_with(prefix),

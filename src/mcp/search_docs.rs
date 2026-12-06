@@ -53,12 +53,8 @@
 //! server builds once at snapshot activation and shares across every request —
 //! the fix for the per-request rebuild the issue reports), while the per-call
 //! [`search`] builds the index per call so the contract stays self-contained
-//! for the tests. The `#[cfg(test)]` tests exercise the per-call seam, so the
-//! module — mirroring `list_sources` / `get_section` / `get_api_checklist` /
-//! `get_command_guidance` / `resources` / `reads` / `commands` — is marked
-//! `#![allow(dead_code)]` while the per-call entry is transitional.
-
-#![allow(dead_code)]
+//! for the tests. The `#[cfg(test)]` tests exercise the per-call seam, and the
+//! wired [048] `ServerHandler` dispatch consumes the indexed entry.
 
 use rmcp::model::{CallToolResult, ContentBlock};
 
@@ -270,6 +266,7 @@ pub fn search_indexed(
 /// Serve the ranked, source-filtered `search_docs` result set, building the
 /// in-memory index per call so the contract stays self-contained. A long-running
 /// server reuses one index through [`search_indexed`] instead (issue #175).
+#[cfg(test)]
 pub fn search(
     manifest: &SnapshotManifest,
     request: &SearchDocsRequest,
