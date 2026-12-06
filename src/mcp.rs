@@ -544,10 +544,13 @@ impl DocsServer {
     }
 
     /// Dispatch a `read_resource` request. The catalog resource returns the
-    /// `catalog` resource view as JSON; any other snapshot-scoped section URI is
-    /// rendered as a single-section resource. An unknown source or an unavailable
-    /// section surfaces as a `RESOURCE_NOT_FOUND` protocol error via the module's
-    /// own typed error.
+    /// `catalog` resource view as JSON; a command-catalog page URI
+    /// (`rust-docs://snapshots/{snapshot}/commands`, with or without a
+    /// `?cursor=` continuation) is read by the command-page reader (issue
+    /// #199); any other snapshot-scoped section URI is rendered as a
+    /// single-section resource. An unknown source or an unavailable section
+    /// surfaces as a `RESOURCE_NOT_FOUND` protocol error via the module's own
+    /// typed error.
     ///
     /// `pub(crate)` for the same reason as [`dispatch_call`]: the [060]
     /// assembled-access-boundary tests drive a caller-forged resource URI through
@@ -578,6 +581,21 @@ impl DocsServer {
             .map_err(|e| bounded_map(e, version))?;
             crate::mcp::resources::catalog_resource_result(&view)
                 .map_err(|e| bounded_map(e, version))?
+        } else if crate::mcp::resources::is_command_page_uri(&uri) {
+            // #199: a command-catalog page URI — the exact URI the catalog
+            // resource advertises (and, when truncated, its concrete
+            // `?cursor=` continuation) — is read by the command-page reader,
+            // which enforces the byte-bounded page and the typed
+            // malformed/foreign-cursor and foreign-snapshot rejections.
+            let view =
+                crate::mcp::resources::read_command_page(&self.catalog, &self.manifest, &uri)
+                    .map_err(|e| bounded_map(e, version))?;
+            serde_json::to_value(&view).map_err(|e| {
+                protocol_error::bound_error(ErrorData::internal_error(
+                    format!("encode command-catalog page: {e}"),
+                    None,
+                ))
+            })?
         } else {
             let view = crate::mcp::resources::read_section_resource_indexed(
                 &self.index,

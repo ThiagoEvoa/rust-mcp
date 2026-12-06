@@ -406,7 +406,46 @@ pub struct CatalogResourceView {
     /// The next page cursor, when the catalog is truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// The concrete URI of the next command-catalog page, when the catalog is
+    /// truncated: the command-catalog page URI carrying this page's continuation
+    /// as a percent-encoded `?cursor=` component
+    /// (`rust-docs://snapshots/{snapshot_id}/commands?cursor=<token>`). A client
+    /// that follows this URI reads the next page directly, without re-deriving
+    /// the cursor. Additive over the [048] base: `#[serde(default,
+    /// skip_serializing_if)]`, so an earlier `CatalogResourceView` without it
+    /// deserializes cleanly and an empty field is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page_uri: Option<String>,
     /// Whether the catalog was truncated by the response cap.
+    pub truncated: bool,
+}
+
+/// The `rust-docs://snapshots/{snapshot_id}/commands` resource payload: one
+/// page of the active snapshot's command catalog, served as JSON.
+///
+/// This is the concrete, readable page a client fetches after discovering the
+/// command-catalog URI — the catalog resource's `resource_uris` entry and
+/// `list_sources`'s `command_catalog_uri` both name it. Each page carries the
+/// compact entries (key, short purpose, and the cited upstream section ids as the
+/// "source references") in catalog order, plus the continuation the client
+/// follows: the raw `next_cursor` token and the concrete `next_page_uri` that
+/// carries it percent-encoded. A final page carries neither.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CommandPageView {
+    /// The active snapshot's identity.
+    pub snapshot_id: String,
+    /// The command entries on this page, in catalog order.
+    pub commands: Vec<CommandEntryView>,
+    /// The next page cursor, when more pages remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// The concrete URI of the next page, when more pages remain: the
+    /// command-catalog URI carrying this page's continuation as a percent-encoded
+    /// `?cursor=` component. A client follows this URI to read the next page
+    /// without re-deriving the cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page_uri: Option<String>,
+    /// Whether this page was truncated by the response cap.
     pub truncated: bool,
 }
 
