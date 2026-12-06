@@ -473,7 +473,11 @@ impl BoundClient {
         // is reported through that slot instead of crashing the batch.
         let mut joins = Vec::with_capacity(urls.len());
         for (i, u) in urls.iter().enumerate() {
-            let permit = sem.clone().acquire_owned().await.unwrap();
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore is unclosed with capacity >= 1");
             let client = self.clone();
             let spawn_url = u.clone();
             let handle = tokio::spawn(async move {
@@ -491,7 +495,7 @@ impl BoundClient {
                 // A transfer that *panicked* would leave its slot unset. Map the
                 // `JoinError` to a typed error so this batch path also preserves
                 // the "no avoidable panic on external input" invariant instead of
-                // deferring to the `unreachable!` guard below.
+                // deferring to the `expect` guard below.
                 Err(join_err) => {
                     tracing::warn!("fetch task for {url} joined with error: {join_err:#}");
                     outcomes[i] = Some(Err(FetchError::Transport {
@@ -504,13 +508,10 @@ impl BoundClient {
 
         outcomes
             .into_iter()
-            .map(|o| match o {
-                Some(r) => r,
-                // Every slot is written exactly once above (both the `Ok` and
-                // `JoinError` arms assign it), so this guard only trips if that
-                // invariant is ever broken.
-                None => unreachable!("every slot was written exactly once"),
-            })
+            // Every slot is written exactly once above (both the `Ok` and
+            // `JoinError` arms assign it), so this expect only trips if that
+            // invariant is ever broken.
+            .map(|o| o.expect("every slot was written exactly once"))
             .collect()
     }
 
