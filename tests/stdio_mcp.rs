@@ -139,6 +139,13 @@ struct Client {
     reader: tokio::io::BufReader<tokio::process::ChildStdout>,
     next_id: u64,
     deadline: tokio::time::Instant,
+    /// The raw stdout line of the most recent response frame, exactly as the
+    /// server wrote it — including the trailing newline the codec appends.
+    /// This is the number the 32 KiB frame cap actually bounds (issue #205):
+    /// the re-serialized parsed response can differ from the wire by the
+    /// newline, and a long or escape-dense request id inflates the frame in
+    /// ways the parsed response hides.
+    last_frame: Option<String>,
 }
 
 impl Client {
@@ -180,6 +187,7 @@ impl Client {
             reader: tokio::io::BufReader::new(stdout),
             next_id: 0,
             deadline: tokio::time::Instant::now() + BUDGET,
+            last_frame: None,
         };
 
         client.initialize().await;
@@ -242,6 +250,15 @@ impl Client {
         self.next_id += 1;
         // `exchange` owns the "write one frame, then read until the matching id"
         // loop, so a numbered request is just a delegated `exchange`.
+        self.exchange(method, params, &json!(id)).await
+    }
+
+    /// Send a JSON-RPC request with an **explicitly supplied** request id — a
+    /// number, a string, or any other JSON value — and return its response.
+    /// The response's `id` is asserted to match the request's exactly, so a
+    /// test can pin the correlation a long or escape-dense string id demands
+    /// (issue #205).
+    async fn request_with_id(&mut self, method: &str, params: &Value, id: &Value) -> Value {
         self.exchange(method, params, id).await
     }
 
@@ -259,29 +276,43 @@ impl Client {
     async fn read_resource(&mut self, uri: &str) -> Value {
         self.request("resources/read", &json!({ "uri": uri })).await
     }
+
+    /// Read a resource by URI with an explicitly supplied request id, returning
+    /// the response.
+    async fn read_resource_with_id(&mut self, uri: &str, id: &Value) -> Value {
+        self.request_with_id("resources/read", &json!({ "uri": uri }), id)
+            .await
+    }
 }
 
 impl Client {
-    /// Send one request and read the matching response, asserting every stdout
-    /// line up to it is a JSON-RPC 2.0 message. Returns the response whose `id`
-    /// matches the request.
-    async fn exchange(&mut self, method: &str, params: &Value, id: u64) -> Value {
-        let message = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let frame = serde_json::to_string(&message)
-            .expect("encoding a hand-built JSON value must not fail");
+    /// Write one JSON-RPC message frame to the child's stdin and flush it.
+    async fn write_frame(&mut self, message: &Value) {
+        let frame =
+            serde_json::to_string(message).expect("encoding a hand-built JSON value must not fail");
         self.stdin
             .write_all(format!("{frame}\n").as_bytes())
             .await
-            .expect("writing a JSON-RPC request to the child's stdin must not fail");
+            .expect("writing a JSON-RPC message to the child's stdin must not fail");
         self.stdin
             .flush()
             .await
             .expect("flushing the child's stdin must not fail");
+    }
+
+    /// Send one request and read the matching response, asserting every stdout
+    /// line up to it is a JSON-RPC 2.0 message. Returns the response whose `id`
+    /// matches the request. The raw wire line of the matching frame is recorded
+    /// in [`Client::last_frame`], so a test can measure the exact bytes the
+    /// 32 KiB cap bounds (issue #205).
+    async fn exchange(&mut self, method: &str, params: &Value, id: &Value) -> Value {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id.clone(),
+            "method": method,
+            "params": params,
+        });
+        self.write_frame(&message).await;
 
         // Read lines until the one whose `id` matches. Every line must be a
         // JSON-RPC 2.0 message — the "stdout carries only protocol traffic"
@@ -291,17 +322,17 @@ impl Client {
                 .deadline
                 .saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                panic!("timed out waiting for the response to `{method}` (id {id})");
+                panic!("timed out waiting for the response to `{method}` (id {id:?})");
             }
             let mut line = String::new();
             match tokio::time::timeout(remaining, self.reader.read_line(&mut line)).await {
                 Ok(Ok(0)) => panic!(
-                    "the server closed stdout before answering `{method}` (id {id}) — \
+                    "the server closed stdout before answering `{method}` (id {id:?}) — \
                      a disconnected server"
                 ),
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => panic!("reading the child's stdout failed: {error}"),
-                Err(_) => panic!("timed out waiting for the response to `{method}` (id {id})"),
+                Err(_) => panic!("timed out waiting for the response to `{method}` (id {id:?})"),
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -316,10 +347,72 @@ impl Client {
                 Some("2.0"),
                 "a non-JSON-RPC object leaked onto stdout: {trimmed}"
             );
-            if value.get("id").and_then(Value::as_u64) == Some(id) {
+            if value.get("id") == Some(id) {
+                // Record the raw wire line — trailing newline included — before
+                // moving it out: this is the frame's exact wire size.
+                self.last_frame = Some(line);
                 return value;
             }
         }
+    }
+
+    /// Send a request and assert the server closes stdout **without answering**
+    /// — no result frame, no error frame, not even a partial line. This is the
+    /// frame-floor transport refusal (issue #205): an oversized request id must
+    /// never be serialized onto the wire, so the only compliant behavior is to
+    /// shut the transport down instead of echoing the id into any frame.
+    async fn request_expect_disconnect(&mut self, method: &str, params: &Value, id: &Value) {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id.clone(),
+            "method": method,
+            "params": params,
+        });
+        self.write_frame(&message).await;
+
+        // The server must not answer: stdout closes with no frame at all. Any
+        // line — a result, an error, or a fragment — would mean the oversized
+        // id (or some reply to it) reached the wire.
+        let mut line = String::new();
+        match tokio::time::timeout(BUDGET, self.reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => {} // EOF with zero bytes: the refusal closed the transport.
+            Ok(Ok(_)) => panic!(
+                "the server answered the oversized-id request instead of refusing it \
+                 transport-side: {line}"
+            ),
+            Ok(Err(error)) => panic!("reading the child's stdout failed: {error}"),
+            Err(_) => panic!(
+                "timed out waiting for the server to close stdout after the \
+                 oversized-id request — the refusal never reached the transport"
+            ),
+        }
+    }
+
+    /// Wait for the child to exit and assert a clean, successful exit. Used
+    /// after [`Client::request_expect_disconnect`], where the server has
+    /// already closed stdout and is winding down its session.
+    async fn wait_clean_exit(&mut self) {
+        match tokio::time::timeout(BUDGET, self.child.wait()).await {
+            Ok(Ok(status)) => {
+                assert!(
+                    status.success(),
+                    "after a frame-floor transport refusal the server must exit \
+                     successfully, got {status:?}"
+                );
+            }
+            Ok(Err(error)) => panic!("waiting on the child failed: {error}"),
+            Err(_) => panic!("the child did not exit within {BUDGET:?} — a likely orphan"),
+        }
+    }
+
+    /// The raw wire bytes of the most recent response frame, exactly as the
+    /// server wrote them to stdout — trailing newline included. This is the
+    /// number the [`MAX_RESPONSE_BYTES`] cap actually bounds (issue #205).
+    fn last_frame_bytes(&self) -> usize {
+        self.last_frame
+            .as_ref()
+            .expect("a response frame has been read since the last check")
+            .len()
     }
 }
 
@@ -3327,24 +3420,51 @@ fn write_wide_purpose_snapshot(data_dir: &std::path::Path, purpose: &str) -> Vec
 /// the raw one — exactly the shape that slipped past an unescaped-byte
 /// backstop and produced an oversized frame.
 fn quote_dense_purpose() -> String {
-    let mut purpose = String::with_capacity(3_700);
-    for i in 0..3_700 {
-        purpose.push(match i % 10 {
+    quote_dense_string(3_700)
+}
+
+/// An escape-dense string of `raw_len` raw characters: per 10 raw characters,
+/// three double quotes, one backslash, and six plain `x`. Each quote and
+/// backslash grows under JSON escaping (two wire bytes each), so the
+/// serialized size runs ahead of the raw character count — the exact growth
+/// issue #205's frame budget must account for when the request id itself is
+/// escape-dense.
+fn quote_dense_string(raw_len: usize) -> String {
+    let mut s = String::with_capacity(raw_len);
+    for i in 0..raw_len {
+        s.push(match i % 10 {
             0..=2 => '"',
             3 => '\\',
             _ => 'x',
         });
     }
-    purpose
+    s
+}
+
+/// The exact wire size a string request id contributes to a JSON-RPC frame:
+/// the standard JSON escaping of the raw characters, enclosing quotes
+/// included. This is what the SDK's codec echoes into every response frame,
+/// and what issue #205's frame budgets must reserve.
+fn string_id_wire_bytes(id: &str) -> usize {
+    serde_json::to_string(id)
+        .expect("a string serializes infallibly")
+        .len()
 }
 
 /// Follow the catalog's continuation stream from `start_uri`, reading only
 /// the URIs each page returns, and collect every page's command keys in page
 /// order. Every frame is asserted to stay under the response cap, no page
 /// URI may repeat (a continuation must always advance), and the walk must
-/// terminate within a bounded page count. Returns the walked keys and the
+/// terminate within a bounded page count. When `id` is `Some`, every page is
+/// read with that explicit request id — and each frame's *raw wire bytes*
+/// (trailing newline included) are additionally asserted to stay under the
+/// cap, the measurement issue #205 requires. Returns the walked keys and the
 /// number of pages visited.
-async fn walk_catalog_continuations(client: &mut Client, start_uri: &str) -> (Vec<String>, usize) {
+async fn walk_catalog_continuations(
+    client: &mut Client,
+    start_uri: &str,
+    id: Option<&Value>,
+) -> (Vec<String>, usize) {
     let mut walked: Vec<String> = Vec::new();
     let mut visited_uris: Vec<String> = Vec::new();
     let mut pages = 0usize;
@@ -3355,7 +3475,10 @@ async fn walk_catalog_continuations(client: &mut Client, start_uri: &str) -> (Ve
             "the walk repeats a page URI ({uri}); a continuation must always advance"
         );
         visited_uris.push(uri.clone());
-        let response = client.read_resource(&uri).await;
+        let response = match id {
+            Some(id) => client.read_resource_with_id(&uri, id).await,
+            None => client.read_resource(&uri).await,
+        };
         assert_eq!(
             response.get("error"),
             None,
@@ -3367,6 +3490,17 @@ async fn walk_catalog_continuations(client: &mut Client, start_uri: &str) -> (Ve
             "the page frame at {uri} must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
              but was {bytes} bytes"
         );
+        if id.is_some() {
+            // Issue #205: with an explicit id the frame's *wire* bytes — the
+            // raw line the server wrote, newline included — are the number the
+            // cap bounds, so assert them too, not just the re-serialized form.
+            let wire = client.last_frame_bytes();
+            assert!(
+                wire <= MAX_RESPONSE_BYTES,
+                "the page frame at {uri} must stay under the {MAX_RESPONSE_BYTES}-byte \
+                 cap on the wire, but was {wire} bytes"
+            );
+        }
         let payload = resource_text_payload(&response, &format!("the page at {uri}"));
         let entries = payload["commands"]
             .as_array()
@@ -3481,7 +3615,7 @@ async fn wide_plain_purposes_trim_the_root_page_and_the_walk_is_lossless() {
     );
 
     // ---- The walk reproduces the full ordered inventory. --------------------
-    let (walked, pages) = walk_catalog_continuations(&mut client, CATALOG_URI).await;
+    let (walked, pages) = walk_catalog_continuations(&mut client, CATALOG_URI, None).await;
     assert!(
         pages >= 2,
         "the wide fixture must split into at least two pages, got {pages}"
@@ -3572,7 +3706,7 @@ async fn quote_dense_purposes_keep_the_root_frame_under_the_cap() {
 
     // The continuation walk is lossless, exactly as for the plain-wide
     // fixture: only the returned continuation URIs are followed.
-    let (walked, _pages) = walk_catalog_continuations(&mut client, CATALOG_URI).await;
+    let (walked, _pages) = walk_catalog_continuations(&mut client, CATALOG_URI, None).await;
     assert_eq!(
         walked, fixture_keys,
         "following only the returned continuation URIs reproduces the fixture's \
@@ -3674,6 +3808,258 @@ async fn an_unpageable_entry_yields_a_metadata_only_root_and_a_bounded_read() {
     assert!(
         serialized_frame_bytes(&again) <= MAX_RESPONSE_BYTES,
         "the re-read root frame stays under the {MAX_RESPONSE_BYTES}-byte cap"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+// ---------------------------------------------------------------------------
+// [P2][MCP] #205 — serialized JSON-RPC request ids in the catalog frame budgets.
+//
+// The SDK's codec echoes the request id into *every* response frame, so a long
+// or escape-dense string id inflates the serialized frame even when the trimmed
+// inner payload fits a fixed envelope. The fix measures the id's exact wire
+// bytes and subtracts them from the payload budgets; an id too large for any
+// compliant reply is refused transport-side without ever being serialized.
+// These tests drive the real spawned `serve` binary and measure the *raw wire
+// bytes* of each frame — the number the 32 KiB cap actually bounds.
+// ---------------------------------------------------------------------------
+
+/// #205 (AC1): a 6,000-byte string request id — 6,002 wire bytes — fits the
+/// frame-floor gate (6,002 + 4,352 ≤ 32,768), so the wide catalog is still
+/// served, but every frame's payload budget must reserve the id's exact wire
+/// bytes: the root page and the dedicated command page both come back as
+/// complete, correctly correlated frames whose raw wire bytes stay under the
+/// 32 KiB cap, and the trimmed pages' continuations walk losslessly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_string_request_id_keeps_catalog_frames_within_the_cap() {
+    let data_dir = fresh_data_dir();
+    // The issue's repro fixture: ~4.8 KiB purposes, so the wide corpus forces
+    // a trim under any id budget.
+    let fixture_keys = write_wide_purpose_snapshot(&data_dir, &"x".repeat(4_800));
+    let mut client = Client::with_data_dir(&data_dir).await;
+
+    // A 6,000-byte string id: 6,002 wire bytes (the two enclosing quotes),
+    // the exact size the issue reports slipping past a fixed envelope.
+    let id_raw = "i".repeat(6_000);
+    assert_eq!(
+        string_id_wire_bytes(&id_raw),
+        6_002,
+        "the test id's serialized form is the size the issue reports"
+    );
+    let id = json!(id_raw);
+
+    // ---- The root catalog: bounded, successful, correlated, trimmed. --------
+    let root = client.read_resource_with_id(CATALOG_URI, &id).await;
+    assert_eq!(
+        root.get("error"),
+        None,
+        "the root catalog must read: {root}"
+    );
+    assert_eq!(
+        root.get("id"),
+        Some(&id),
+        "the root frame echoes the request's original 6,000-byte id verbatim"
+    );
+    let root_wire = client.last_frame_bytes();
+    assert!(
+        root_wire <= MAX_RESPONSE_BYTES,
+        "the root catalog frame — measured on the wire, the raw bytes the server \
+         wrote — must stay under the {MAX_RESPONSE_BYTES}-byte cap, but was \
+         {root_wire} bytes"
+    );
+    let payload = resource_text_payload(&root, "the root catalog");
+    assert_eq!(
+        payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the trimmed root page keeps the snapshot identity"
+    );
+    assert!(
+        payload["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "the trimmed root page keeps the per-source status rows: {payload}"
+    );
+    let root_keys: Vec<String> = payload["commands"]
+        .as_array()
+        .expect("the root page carries its command entries")
+        .iter()
+        .filter_map(|entry| entry["key"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !root_keys.is_empty(),
+        "the trimmed root page still carries its first page of entries"
+    );
+    assert!(
+        root_keys.len() < fixture_keys.len(),
+        "the wide entries plus the id's wire bytes must force a trim: the root \
+         page emitted {} of {} keys",
+        root_keys.len(),
+        fixture_keys.len()
+    );
+    assert_eq!(
+        payload["truncated"],
+        json!(true),
+        "the id's wire bytes leave the full page unfittable, so it is truncated"
+    );
+    let root_next_uri = payload["next_page_uri"]
+        .as_str()
+        .expect("a truncated root page advertises its continuation URI");
+
+    // ---- The dedicated command page: bounded under the same id. -------------
+    let page = client.read_resource_with_id(root_next_uri, &id).await;
+    assert_eq!(
+        page.get("error"),
+        None,
+        "the command page must read: {page}"
+    );
+    assert_eq!(
+        page.get("id"),
+        Some(&id),
+        "the command-page frame echoes the id verbatim"
+    );
+    let page_wire = client.last_frame_bytes();
+    assert!(
+        page_wire <= MAX_RESPONSE_BYTES,
+        "the command-page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {page_wire} bytes"
+    );
+
+    // ---- The continuation walk is lossless under the same id. ---------------
+    let (walked, pages) = walk_catalog_continuations(&mut client, CATALOG_URI, Some(&id)).await;
+    assert!(
+        pages >= 2,
+        "the wide fixture must split into at least two pages, got {pages}"
+    );
+    assert_eq!(
+        walked, fixture_keys,
+        "following only the returned continuation URIs with the long id \
+         concatenates to the fixture's full ordered inventory — no skips, no \
+         duplicates, no repeats"
+    );
+    assert_eq!(
+        &walked[..root_keys.len()],
+        root_keys.as_slice(),
+        "the root page is the walk's prefix"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// #205 (AC2): an id that grows under JSON escaping still fits the gate — a
+/// 4,300-character quote/backslash-dense id serializes to 6,022 wire bytes —
+/// so the default fixture's root page is trimmed to a compliant, correctly
+/// correlated frame whose *wire* bytes (not the re-serialized parsed response)
+/// stay under the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_dense_request_id_within_the_gate_trims_to_a_compliant_frame() {
+    let mut client = Client::new().await;
+
+    // The escape-dense pattern at 4,300 raw characters: 6,022 wire bytes.
+    // 6,022 + 4,352 = 10,374 ≤ 32,768, so the gate passes — but the id's wire
+    // bytes are far too large for a fixed envelope to ignore.
+    let id_raw = quote_dense_string(4_300);
+    assert_eq!(
+        string_id_wire_bytes(&id_raw),
+        6_022,
+        "the escape-dense test id serializes to the size the arithmetic predicts"
+    );
+    let id = json!(id_raw);
+
+    let root = client.read_resource_with_id(CATALOG_URI, &id).await;
+    assert_eq!(
+        root.get("error"),
+        None,
+        "the root catalog must read: {root}"
+    );
+    assert_eq!(
+        root.get("id"),
+        Some(&id),
+        "the frame echoes the escape-dense id verbatim — escaping it differently \
+         would break correlation"
+    );
+    let root_wire = client.last_frame_bytes();
+    assert!(
+        root_wire <= MAX_RESPONSE_BYTES,
+        "the root frame's raw wire bytes must stay under the {MAX_RESPONSE_BYTES}-byte \
+         cap — the id's escaped size is what the budget reserved — but was \
+         {root_wire} bytes"
+    );
+    let payload = resource_text_payload(&root, "the root catalog");
+    assert_eq!(
+        payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the trimmed page keeps the snapshot identity"
+    );
+    assert!(
+        payload["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "the trimmed page keeps the per-source status rows: {payload}"
+    );
+    assert_eq!(
+        payload["truncated"],
+        json!(true),
+        "the id's wire bytes must force a meaningful trim on the default fixture"
+    );
+    assert!(
+        payload["next_page_uri"].is_string(),
+        "the trimmed page advertises its continuation URI"
+    );
+    assert!(
+        payload["next_cursor"].is_string(),
+        "the trimmed page also carries the raw cursor token"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// #205 (AC2): an id whose wire bytes leave less than the frame floor — a
+/// 20,300-character escape-dense id serializes to 28,422 wire bytes, six past
+/// the 28,416 boundary — cannot yield a compliant frame at all. The server
+/// must refuse it transport-side: no response frame of any kind is serialized
+/// onto stdout (the oversized id is never echoed), the transport closes, and
+/// the process exits cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_escaped_request_id_is_refused_without_touching_the_wire() {
+    let mut client = Client::new().await;
+
+    // 28,422 wire bytes + the 4,352-byte floor = 32,774 > 32,768: past the
+    // gate, no payload can rescue the frame.
+    let id_raw = quote_dense_string(20_300);
+    assert_eq!(
+        string_id_wire_bytes(&id_raw),
+        28_422,
+        "the refusal test id serializes six bytes past the gate boundary"
+    );
+    let id = json!(id_raw);
+
+    // The request goes out; the server must not answer it — not with a result,
+    // not with an error frame. stdout closes with no frame at all.
+    client
+        .request_expect_disconnect("resources/read", &json!({ "uri": CATALOG_URI }), &id)
+        .await;
+
+    // The refusal ends the session cleanly: a successful self-exit, no orphan.
+    client.wait_clean_exit().await;
+}
+
+/// #205 (AC3): an ordinary short string id changes nothing about the walk: the
+/// full ordered catalog is still traversed page by page with that id echoed on
+/// every frame — no skips, no duplicates, no repeated pages. (The numeric-id
+/// client's unchanged behavior is proven by the pre-existing #201 walks.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_string_request_ids_walk_the_full_ordered_catalog() {
+    let data_dir = fresh_data_dir();
+    let fixture_keys = write_wide_purpose_snapshot(&data_dir, &"x".repeat(4_800));
+    let mut client = Client::with_data_dir(&data_dir).await;
+
+    let id = json!("walk-alice");
+    let (walked, pages) = walk_catalog_continuations(&mut client, CATALOG_URI, Some(&id)).await;
+    assert!(
+        pages >= 2,
+        "the wide fixture must split into at least two pages, got {pages}"
+    );
+    assert_eq!(
+        walked, fixture_keys,
+        "an ordinary string id still walks the snapshot file's full ordered \
+         inventory — no skips, no duplicates, no repeats"
     );
 
     client.close_and_wait_clean().await;

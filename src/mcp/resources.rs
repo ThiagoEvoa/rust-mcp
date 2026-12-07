@@ -729,6 +729,14 @@ fn catalog_entry_view_from(entry: &crate::model::CommandEntry) -> CommandEntryVi
 /// * **Even the metadata cannot fit:** a bounded, typed [`AppError`] — never an
 ///   oversized frame.
 ///
+/// # Frame budget and the request id (issue #205)
+///
+/// `id_wire_bytes` is the exact serialized size of the echoed request `id` the
+/// codec will carry on the wire. It is subtracted from the payload budget so the
+/// complete root frame — skeleton, echoed id, and escaped payload — stays under
+/// [`MAX_RESPONSE_BYTES`] even for a long or escape-dense string id. `0`
+/// reproduces the pre-#205 accounting (no id to account for).
+///
 /// # Errors
 ///
 /// Returns an [`AppError`] when the active snapshot cannot be serialised for its
@@ -742,6 +750,7 @@ pub fn catalog_resource_view(
     cursor: Option<&str>,
     as_of: Instant,
     threshold: StaleThreshold,
+    id_wire_bytes: usize,
 ) -> Result<CatalogResourceView, AppError> {
     // 1. The snapshot identity, the corpus hash, and the per-source status rows.
     let report = build_report(manifest, as_of, threshold);
@@ -773,7 +782,7 @@ pub fn catalog_resource_view(
     //    *actually emitted* — never from the wider inventory page — so the
     //    dedicated command-page reader resumes exactly where the root stops.
     let total_keys = catalog.keys().len();
-    let budget = catalog_payload_budget();
+    let budget = catalog_payload_budget(id_wire_bytes);
     let mut emitted = commands.len();
     let mut view = root_catalog_view(
         &report.snapshot_id,
@@ -962,6 +971,13 @@ pub fn render_catalog(view: &CatalogResourceView) -> String {
 /// check. An over-budget page is a typed [`AppError`] — a defensive safety net,
 /// since [`catalog_resource_view`] already bounds every page it emits.
 ///
+/// # Frame budget and the request id (issue #205)
+///
+/// `id_wire_bytes` is the exact serialized size of the echoed request `id`; it
+/// is subtracted from the catalog payload budget so the assembled frame stays
+/// under [`MAX_RESPONSE_BYTES`] for a long or escape-dense string id too. `0`
+/// reproduces the pre-#205 accounting.
+///
 /// Returns the structured JSON `Value`; the text rendering is the compact
 /// companion a human or older client reads.
 ///
@@ -970,7 +986,10 @@ pub fn render_catalog(view: &CatalogResourceView) -> String {
 /// Returns [`AppError::RuntimeStart`] when the escaped payload exceeds the
 /// catalog payload budget, when the rendered text exceeds the response cap, or
 /// when serialisation fails.
-pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json::Value, AppError> {
+pub fn catalog_resource_result(
+    view: &CatalogResourceView,
+    id_wire_bytes: usize,
+) -> Result<serde_json::Value, AppError> {
     let structured = serde_json::to_value(view).map_err(|e| {
         AppError::runtime_start(
             "encode catalog resource structured output",
@@ -988,7 +1007,7 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
         Err(_) => MAX_RESPONSE_BYTES + 1,
     };
     let text = render_catalog(view);
-    if escaped > catalog_payload_budget() {
+    if escaped > catalog_payload_budget(id_wire_bytes) {
         return Err(AppError::runtime_start(
             format!(
                 "catalog resource ({escaped} bytes) exceeds the \
@@ -1018,46 +1037,71 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
 // ---------------------------------------------------------------------------
 
 /// The fixed, conservative overhead the command-page wire frame carries beyond
-/// the JSON payload: the JSON-RPC/`contents` skeleton, the `application/json`
-/// MIME type, the frame newline, and the echoed request URI. The echoed URI is
-/// capped at [`MAX_IDENTIFIER_BYTES`] by the handler boundary's identifier cap
-/// before this read runs, and the URI parser's charset gate
-/// ([`parse_command_page_uri`]) rejects every character whose JSON escaping
-/// would expand it — a Cc control character, a `"`, or a `\` — before
+/// the JSON payload, *independent of the request id*: the JSON-RPC/`contents`
+/// skeleton, the `application/json` MIME type, the frame newline, and the echoed
+/// request URI. The echoed URI is capped at [`MAX_IDENTIFIER_BYTES`] by the
+/// handler boundary's identifier cap before this read runs, and the URI parser's
+/// charset gate ([`parse_command_page_uri`]) rejects every character whose JSON
+/// escaping would expand it — a Cc control character, a `"`, or a `\` — before
 /// the read runs, so every URI that reaches this point escapes to itself and
-/// contributes at most [`MAX_IDENTIFIER_BYTES`] bytes. Subtracting this
-/// envelope from [`MAX_RESPONSE_BYTES`] yields the payload budget every
-/// candidate page is measured against, so a page that fits the budget keeps
-/// the complete serialized frame under the cap.
+/// contributes at most [`MAX_IDENTIFIER_BYTES`] bytes. The echoed request `id`
+/// is a *separate*, variable term accounted by [`command_page_payload_budget`]
+/// (issue #205), not part of this fixed envelope. Subtracting this envelope and
+/// the id's wire bytes from [`MAX_RESPONSE_BYTES`] yields the payload budget
+/// every candidate page is measured against, so a page that fits the budget
+/// keeps the complete serialized frame under the cap.
 const COMMAND_PAGE_ENVELOPE_BYTES: usize = 256 + MAX_IDENTIFIER_BYTES;
+
+/// The conservative floor a request id must leave for *any* catalog reply
+/// (issue #205): the largest fixed frame envelope this surface carries,
+/// [`COMMAND_PAGE_ENVELOPE_BYTES`]. The handler's frame-floor gate refuses a
+/// request whose echoed id leaves less than this much room for a minimal,
+/// correctly-correlated reply within [`MAX_RESPONSE_BYTES`], so the gate and the
+/// command-page budget share one threshold. An id whose wire bytes plus this
+/// floor exceed the cap can never yield a compliant frame, whatever the payload.
+pub(crate) const FRAME_FLOOR_BYTES: usize = COMMAND_PAGE_ENVELOPE_BYTES;
 
 /// The payload budget every candidate command page is measured against: the
 /// full [`MAX_RESPONSE_BYTES`] cap minus the fixed [`COMMAND_PAGE_ENVELOPE_BYTES`]
-/// overhead. `saturating_sub` keeps this total if the cap ever shrinks below
-/// the envelope (a zero budget then rejects every candidate, never panics).
-fn command_page_payload_budget() -> usize {
-    MAX_RESPONSE_BYTES.saturating_sub(COMMAND_PAGE_ENVELOPE_BYTES)
+/// overhead *and* the echoed request id's wire bytes (issue #205). The codec
+/// echoes the request `id` into every frame, so a long or escape-dense string id
+/// consumes payload room the page entries would otherwise have; subtracting
+/// `id_wire_bytes` keeps the complete serialized frame under the cap. `0`
+/// reproduces the pre-#205 accounting (no id to account for). `saturating_sub`
+/// keeps this total if the cap ever shrinks below the envelope plus id (a zero
+/// budget then rejects every candidate, never panics).
+fn command_page_payload_budget(id_wire_bytes: usize) -> usize {
+    MAX_RESPONSE_BYTES.saturating_sub(COMMAND_PAGE_ENVELOPE_BYTES.saturating_add(id_wire_bytes))
 }
 
 /// The fixed, conservative overhead the root catalog's wire frame carries
-/// beyond the escaped payload (issue #201): the JSON-RPC/`contents` skeleton,
-/// the fixed 19-byte `rust-docs://catalog` URI, the `application/json` MIME
-/// type, the frame newline, and the request `id` as a JSON number. Unlike the
+/// beyond the escaped payload, *independent of the request id* (issue #201):
+/// the JSON-RPC/`contents` skeleton, the fixed 19-byte `rust-docs://catalog`
+/// URI, the `application/json` MIME type, and the frame newline. Unlike the
 /// command-page surface there is **no identifier-echo term**: the root route is
 /// matched by the fixed [`CATALOG_URI`] literal (exact-match routing), so the
 /// echoed URI is the constant 19-byte string and never a caller-supplied
-/// identifier. 256 bytes is conservative for the skeleton plus the id digits.
+/// identifier. The echoed request `id` is a *separate*, variable term accounted
+/// by [`catalog_payload_budget`] (issue #205) — before #205 this envelope
+/// conservatively folded the id in as "a JSON number", but a string (or
+/// escaped) id can far exceed that, so the id's wire bytes are now subtracted
+/// explicitly. 256 bytes is conservative for the skeleton alone.
 const ROOT_CATALOG_ENVELOPE_BYTES: usize = 256;
 
 /// The payload budget the root catalog page is measured against: the full
 /// [`MAX_RESPONSE_BYTES`] cap minus the fixed [`ROOT_CATALOG_ENVELOPE_BYTES`]
-/// overhead. Every candidate root page is measured on its *escaped* payload —
-/// the exact bytes `contents[].text` carries on the wire (issue #201) — so a
-/// page that fits this budget keeps the complete serialized frame under the
-/// cap. `saturating_sub` keeps this total if the cap ever shrinks below the
-/// envelope (a zero budget then rejects every candidate, never panics).
-fn catalog_payload_budget() -> usize {
-    MAX_RESPONSE_BYTES.saturating_sub(ROOT_CATALOG_ENVELOPE_BYTES)
+/// overhead *and* the echoed request id's wire bytes (issue #205). The codec
+/// echoes the request `id` into every frame, so a long or escape-dense string id
+/// consumes payload room the catalog entries would otherwise have; subtracting
+/// `id_wire_bytes` keeps the complete serialized frame under the cap. `0`
+/// reproduces the pre-#205 accounting (no id to account for). Every candidate
+/// root page is measured on its *escaped* payload — the exact bytes
+/// `contents[].text` carries on the wire (issue #201) — so a page that fits
+/// this budget keeps the complete serialized frame under the cap.
+/// `saturating_sub` keeps this total if the cap ever shrinks below the envelope
+/// plus id (a zero budget then rejects every candidate, never panics).
+fn catalog_payload_budget(id_wire_bytes: usize) -> usize {
+    MAX_RESPONSE_BYTES.saturating_sub(ROOT_CATALOG_ENVELOPE_BYTES.saturating_add(id_wire_bytes))
 }
 
 /// Measure the payload a [`CatalogResourceView`] contributes to the wire frame:
@@ -1370,10 +1414,18 @@ fn command_page_payload_bytes(view: &CommandPageView) -> usize {
 /// malformed cursor is a typed [`CommandPageError::Cursor`], and a URI naming
 /// a foreign snapshot is [`CommandPageError::MismatchedSnapshot`]. Total and
 /// pure: no filesystem, no process, no network.
+///
+/// # Frame budget and the request id (issue #205)
+///
+/// `id_wire_bytes` is the exact serialized size of the echoed request `id`; it
+/// is subtracted from the page payload budget so the complete command-page frame
+/// stays under [`MAX_RESPONSE_BYTES`] for a long or escape-dense string id too.
+/// `0` reproduces the pre-#205 accounting.
 pub fn read_command_page(
     catalog: &CommandCatalog,
     manifest: &SnapshotManifest,
     uri: &str,
+    id_wire_bytes: usize,
 ) -> Result<CommandPageView, CommandPageError> {
     // 1. The form: the exact canonical grammar, or a typed malformed URI.
     let parsed = parse_command_page_uri(uri)?;
@@ -1409,7 +1461,7 @@ pub fn read_command_page(
     //    that fits guarantees the terminal form fits).
     let all = catalog.keys();
     let remaining: &[String] = all.get(start..).unwrap_or(&[]);
-    let budget = command_page_payload_budget();
+    let budget = command_page_payload_budget(id_wire_bytes);
     let mut chosen: Vec<CommandEntryView> = Vec::new();
     let mut truncated = false;
     let mut next_cursor: Option<String> = None;
@@ -1586,7 +1638,7 @@ mod tests {
     #[test]
     fn the_catalog_advertises_the_active_snapshot_and_command_page_uri() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
 
         // The active snapshot is advertised.
@@ -1610,7 +1662,7 @@ mod tests {
     #[test]
     fn advertised_section_uris_are_exact_known_identities_not_arbitrary_paths() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
 
         let snap = m.body.snapshot_id.as_str();
@@ -1662,7 +1714,7 @@ mod tests {
         // advertised section URIs carry URI-safe ids that parse back through the
         // section grammar.
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
         let prefix = format!(
             "rust-docs://snapshots/{}/sections/",
@@ -1684,7 +1736,7 @@ mod tests {
         // AC1: the value this module builds agrees with the [048] schema.
         use crate::mcp::schema::{output_schema, value_conforms};
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
         let json = serde_json::to_value(&view).expect("the view serialises");
         let schema = output_schema::<CatalogResourceView>();
@@ -1706,7 +1758,7 @@ mod tests {
         let m = snapshot();
         let served = served_catalog(&m);
         let base = command_page_uri(m.body.snapshot_id.as_str());
-        let view = read_command_page(&served, &m, &base).expect("the first page reads");
+        let view = read_command_page(&served, &m, &base, 0).expect("the first page reads");
         let json = serde_json::to_value(&view).expect("the view serialises");
         let schema = output_schema::<CommandPageView>();
         value_conforms(&schema, &json)
@@ -1720,7 +1772,7 @@ mod tests {
     #[test]
     fn catalog_sources_carry_the_same_scope_and_provenance_as_list_sources() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
 
         // Every catalog source row carries a real entry URL, a non-zero section
@@ -1767,9 +1819,9 @@ mod tests {
     #[test]
     fn the_catalog_resource_result_is_structured_and_within_cap() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
-        let structured = catalog_resource_result(&view).expect("the result fits the cap");
+        let structured = catalog_resource_result(&view, 0).expect("the result fits the cap");
         assert!(structured.is_object(), "the result is a JSON object");
         assert_eq!(
             structured["snapshot_id"],
@@ -1789,7 +1841,7 @@ mod tests {
     #[test]
     fn the_first_page_lists_keys_purposes_and_source_references() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
 
         // Every returned entry carries its key, a non-empty short purpose, and
@@ -1837,6 +1889,7 @@ mod tests {
                 cursor.as_deref(),
                 as_of(),
                 threshold(),
+                0,
             )
             .expect("the page builds");
             for entry in &view.commands {
@@ -1861,7 +1914,7 @@ mod tests {
     #[test]
     fn a_requested_limit_is_honoured_and_echoed_as_truncation() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), Some(3), None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), Some(3), None, as_of(), threshold(), 0)
             .expect("the page builds");
         assert_eq!(
             view.commands.len(),
@@ -1877,7 +1930,7 @@ mod tests {
     #[test]
     fn a_zero_limit_yields_an_empty_page_with_a_continuation() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), Some(0), None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), Some(0), None, as_of(), threshold(), 0)
             .expect("the page builds");
         assert!(
             view.commands.is_empty(),
@@ -1956,9 +2009,16 @@ mod tests {
     #[test]
     fn the_catalog_view_rejects_a_malformed_cursor() {
         let m = snapshot();
-        let err =
-            catalog_resource_view(&m, &catalog(), None, Some("garbage"), as_of(), threshold())
-                .expect_err("a malformed cursor rejects the view build");
+        let err = catalog_resource_view(
+            &m,
+            &catalog(),
+            None,
+            Some("garbage"),
+            as_of(),
+            threshold(),
+            0,
+        )
+        .expect_err("a malformed cursor rejects the view build");
         // Mapped to an operational error at this layer; the [048] contract maps
         // it to INVALID_PARAMS for the client.
         assert!(
@@ -1971,11 +2031,11 @@ mod tests {
     fn a_matching_catalog_cursor_resumes_the_next_page() {
         // Page 1 mints a cursor; resuming it returns the following keys.
         let m = snapshot();
-        let page1 = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let page1 = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("page 1 builds");
         let cursor = page1.next_cursor.clone().expect("page 1 is truncated");
         let page2 =
-            catalog_resource_view(&m, &catalog(), None, Some(&cursor), as_of(), threshold())
+            catalog_resource_view(&m, &catalog(), None, Some(&cursor), as_of(), threshold(), 0)
                 .expect("page 2 resumes");
         // The two pages are disjoint and together a prefix of the catalog.
         let keys: Vec<String> = catalog().keys();
@@ -2024,13 +2084,13 @@ mod tests {
         // fits instead of emitting an oversized frame or rejecting outright.
         let m = snapshot();
         let catalog = wide_catalog(8, &"x".repeat(6_500));
-        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
             .expect("a wide catalog still serves a bounded root page");
 
         // The emitted page fits the budget on its escaped payload, and the
         // trim is observable: fewer entries than the five-key inventory page.
         assert!(
-            catalog_payload_bytes(&view) <= catalog_payload_budget(),
+            catalog_payload_bytes(&view) <= catalog_payload_budget(0),
             "the emitted root page fits the frame budget"
         );
         assert!(
@@ -2056,7 +2116,7 @@ mod tests {
         let mut uri = view.next_page_uri.clone().expect("a continuation URI");
         let mut pages = 1;
         loop {
-            let page = read_command_page(&catalog, &m, &uri).expect("the continuation reads");
+            let page = read_command_page(&catalog, &m, &uri, 0).expect("the continuation reads");
             seen.extend(page.commands.iter().map(|e| e.key.clone()));
             pages += 1;
             assert!(pages <= 10, "the walk is bounded");
@@ -2108,10 +2168,10 @@ mod tests {
         // The fix: the emitted root page is measured on the escaped payload
         // and trimmed to fit — never an oversized frame, never a discovery
         // dead end while the metadata fits.
-        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
             .expect("the escaped boundary trims instead of rejecting");
         assert!(
-            catalog_payload_bytes(&view) <= catalog_payload_budget(),
+            catalog_payload_bytes(&view) <= catalog_payload_budget(0),
             "the emitted page fits the frame budget"
         );
         assert!(
@@ -2130,7 +2190,7 @@ mod tests {
         // rejection — never an oversized frame, never a silent stall.
         let m = snapshot();
         let catalog = wide_catalog(1, &"x".repeat(40_000));
-        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
             .expect("the metadata-only root page is a bounded success");
 
         assert!(
@@ -2153,7 +2213,7 @@ mod tests {
         // Following the advertised continuation, the dedicated surface gives
         // the explicit bounded rejection for the unpageable entry.
         let uri = view.next_page_uri.clone().expect("a continuation URI");
-        let err = read_command_page(&catalog, &m, &uri)
+        let err = read_command_page(&catalog, &m, &uri, 0)
             .expect_err("the entry is unpageable on the dedicated surface");
         match err {
             CommandPageError::EntryTooLarge { key } => {
@@ -2196,7 +2256,7 @@ mod tests {
             },
         ];
         let catalog = CommandCatalog::from_entries(entries);
-        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
 
         // Only the first entry fits: the emitted page is the frame-bounded
@@ -2233,7 +2293,7 @@ mod tests {
     #[test]
     fn the_catalog_advertises_all_sources_in_registry_order() {
         let m = snapshot();
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
         assert_eq!(view.sources.len(), 8, "all eight sources are advertised");
         let order: Vec<&str> = view.sources.iter().map(|s| s.id.as_str()).collect();
@@ -2246,9 +2306,9 @@ mod tests {
     #[test]
     fn the_catalog_view_is_deterministic() {
         let m = snapshot();
-        let a = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let a = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("builds");
-        let b = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let b = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("builds");
         assert_eq!(a, b, "two builds of the same inputs are identical");
     }
@@ -2259,7 +2319,7 @@ mod tests {
         // defensively.
         let wide = "x".repeat(4096);
         let mut view =
-            catalog_resource_view(&snapshot(), &catalog(), None, None, as_of(), threshold())
+            catalog_resource_view(&snapshot(), &catalog(), None, None, as_of(), threshold(), 0)
                 .expect("the base catalog builds");
         view.commands = (0..128)
             .map(|i| CommandEntryView {
@@ -2279,7 +2339,7 @@ mod tests {
             serde_json::to_vec(&view).expect("serialise").len() > MAX_RESPONSE_BYTES,
             "precondition: the view exceeds the cap"
         );
-        let err = catalog_resource_result(&view).expect_err("an over-cap view is rejected");
+        let err = catalog_resource_result(&view, 0).expect_err("an over-cap view is rejected");
         assert!(
             err.to_string().contains("exceeds the")
                 && err.to_string().contains(&MAX_RESPONSE_BYTES.to_string()),
@@ -2836,7 +2896,7 @@ mod tests {
         let m = snapshot();
         let catalog = served_catalog(&m);
         let base = command_page_uri(m.body.snapshot_id.as_str());
-        let view = read_command_page(&catalog, &m, &base).expect("the first page reads");
+        let view = read_command_page(&catalog, &m, &base, 0).expect("the first page reads");
 
         assert!(!view.commands.is_empty(), "the first page is non-empty");
         for entry in &view.commands {
@@ -2879,11 +2939,11 @@ mod tests {
         // The measured payload fits the envelope-subtracted budget, and the
         // two plus the envelope are exactly the cap.
         assert!(
-            command_page_payload_bytes(&view) <= command_page_payload_budget(),
+            command_page_payload_bytes(&view) <= command_page_payload_budget(0),
             "the page fits the payload budget"
         );
         assert_eq!(
-            command_page_payload_budget() + COMMAND_PAGE_ENVELOPE_BYTES,
+            command_page_payload_budget(0) + COMMAND_PAGE_ENVELOPE_BYTES,
             MAX_RESPONSE_BYTES,
             "the budget and envelope account for the whole cap"
         );
@@ -2904,7 +2964,7 @@ mod tests {
         let mut uri = base.clone();
         let mut pages = 0;
         loop {
-            let view = read_command_page(&catalog, &m, &uri)
+            let view = read_command_page(&catalog, &m, &uri, 0)
                 .unwrap_or_else(|e| panic!("the advertised URI '{uri}' must read: {e}"));
             for entry in &view.commands {
                 assert!(!entry.purpose.is_empty(), "each entry keeps its purpose");
@@ -2916,7 +2976,7 @@ mod tests {
             }
             // Every page's measured payload fits the cap with its envelope.
             assert!(
-                command_page_payload_bytes(&view) <= command_page_payload_budget(),
+                command_page_payload_bytes(&view) <= command_page_payload_budget(0),
                 "page {pages} fits the payload budget"
             );
             pages += 1;
@@ -2966,10 +3026,10 @@ mod tests {
         // surface a bounded, typed rejection — never a silent drop, never an
         // empty repeated page.
         let m = snapshot();
-        let purpose = "x".repeat(command_page_payload_budget() + 1024);
+        let purpose = "x".repeat(command_page_payload_budget(0) + 1024);
         let catalog = CommandCatalog::from_entries(vec![synthetic_entry("cargo huge", &purpose)]);
         let base = command_page_uri(m.body.snapshot_id.as_str());
-        let err = read_command_page(&catalog, &m, &base)
+        let err = read_command_page(&catalog, &m, &base, 0)
             .expect_err("an unpageable entry is rejected, not silently dropped");
         match &err {
             CommandPageError::EntryTooLarge { key } => {
@@ -3006,18 +3066,18 @@ mod tests {
         let small = synthetic_entry("cargo small", "a small purpose");
         let big = synthetic_entry(
             "cargo big",
-            &"x".repeat(command_page_payload_budget() + 1024),
+            &"x".repeat(command_page_payload_budget(0) + 1024),
         );
         let catalog = CommandCatalog::from_entries(vec![small, big]);
         let base = command_page_uri(m.body.snapshot_id.as_str());
         // Page 1 carries the small entry and advances the continuation.
-        let page = read_command_page(&catalog, &m, &base).expect("the first page reads");
+        let page = read_command_page(&catalog, &m, &base, 0).expect("the first page reads");
         assert_eq!(page.commands.len(), 1, "the fitting entry is served");
         assert_eq!(page.commands[0].key, "cargo small");
         assert!(page.truncated, "the page knows more entries follow");
         let next_uri = page.next_page_uri.clone().expect("the continuation URI");
         // Page 2: the only remaining entry is unpageable — typed rejection.
-        let err = read_command_page(&catalog, &m, &next_uri)
+        let err = read_command_page(&catalog, &m, &next_uri, 0)
             .expect_err("the unpageable entry is rejected");
         assert!(
             matches!(err, CommandPageError::EntryTooLarge { ref key } if key == "cargo big"),
@@ -3031,7 +3091,7 @@ mod tests {
         // Truncated (the default page of the many-key catalog): the concrete
         // continuation URI is advertised, it is exactly the read the
         // command-page reader serves, and it resumes after the first page.
-        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold())
+        let view = catalog_resource_view(&m, &catalog(), None, None, as_of(), threshold(), 0)
             .expect("the catalog builds");
         assert!(view.truncated, "the bundled catalog page is truncated");
         let next_uri = view
@@ -3067,7 +3127,8 @@ mod tests {
             view.commands.len(),
             "the continuation resumes after the advertised page"
         );
-        let page2 = read_command_page(&catalog(), &m, &next_uri).expect("the advertised URI reads");
+        let page2 =
+            read_command_page(&catalog(), &m, &next_uri, 0).expect("the advertised URI reads");
         assert!(!page2.commands.is_empty(), "the next page is non-empty");
         assert_ne!(
             page2.commands[0].key, view.commands[0].key,
@@ -3081,7 +3142,7 @@ mod tests {
             synthetic_entry("cargo b", "second"),
             synthetic_entry("cargo c", "third"),
         ]);
-        let full = catalog_resource_view(&m, &small, Some(5), None, as_of(), threshold())
+        let full = catalog_resource_view(&m, &small, Some(5), None, as_of(), threshold(), 0)
             .expect("the small catalog builds");
         assert!(!full.truncated, "a three-entry catalog is not truncated");
         assert!(
@@ -3101,8 +3162,8 @@ mod tests {
         let m = snapshot();
         let catalog = served_catalog(&m);
         let base = command_page_uri(m.body.snapshot_id.as_str());
-        let a = read_command_page(&catalog, &m, &base).expect("the first read");
-        let b = read_command_page(&catalog, &m, &base).expect("the second read");
+        let a = read_command_page(&catalog, &m, &base, 0).expect("the first read");
+        let b = read_command_page(&catalog, &m, &base, 0).expect("the second read");
         assert_eq!(
             serde_json::to_string(&a).expect("serialise"),
             serde_json::to_string(&b).expect("serialise"),
@@ -3120,7 +3181,8 @@ mod tests {
         // A cursor minted for another operation cannot continue the catalog.
         let wrong_op = Cursor::mint(Operation::Search, &FilterKey::all(), None, sid, 0).to_token();
         let uri = command_page_uri_continuation(sid.as_str(), &wrong_op);
-        let err = read_command_page(&catalog, &m, &uri).expect_err("a wrong-op cursor is rejected");
+        let err =
+            read_command_page(&catalog, &m, &uri, 0).expect_err("a wrong-op cursor is rejected");
         match &err {
             CommandPageError::Cursor(CursorError::Mismatch { field, .. }) => {
                 assert_eq!(
@@ -3137,8 +3199,8 @@ mod tests {
         let wrong_snap =
             Cursor::mint(Operation::Catalog, &FilterKey::all(), None, &foreign, 0).to_token();
         let uri = command_page_uri_continuation(sid.as_str(), &wrong_snap);
-        let err =
-            read_command_page(&catalog, &m, &uri).expect_err("a wrong-snapshot cursor is rejected");
+        let err = read_command_page(&catalog, &m, &uri, 0)
+            .expect_err("a wrong-snapshot cursor is rejected");
         match &err {
             CommandPageError::Cursor(CursorError::Mismatch { field, .. }) => {
                 assert_eq!(
@@ -3154,7 +3216,7 @@ mod tests {
         // before any cursor parsing, so even a well-formed cursor for the
         // active snapshot is reported as the URI's own snapshot mismatch.
         let foreign_uri = command_page_uri(foreign.as_str());
-        let err = read_command_page(&catalog, &m, &foreign_uri)
+        let err = read_command_page(&catalog, &m, &foreign_uri, 0)
             .expect_err("a foreign-snapshot URI is rejected");
         assert!(
             matches!(err, CommandPageError::MismatchedSnapshot { .. }),
@@ -3163,7 +3225,7 @@ mod tests {
         let active_cursor =
             Cursor::mint(Operation::Catalog, &FilterKey::all(), None, sid, 0).to_token();
         let foreign_with_cursor = command_page_uri_continuation(foreign.as_str(), &active_cursor);
-        let err = read_command_page(&catalog, &m, &foreign_with_cursor)
+        let err = read_command_page(&catalog, &m, &foreign_with_cursor, 0)
             .expect_err("a foreign-snapshot URI with a cursor is still a mismatch");
         assert!(
             matches!(err, CommandPageError::MismatchedSnapshot { .. }),
@@ -3172,7 +3234,7 @@ mod tests {
 
         // A raw (unencoded) non-cursor token is a malformed cursor.
         let uri = format!("{base}?cursor=not-a-cursor");
-        let err = read_command_page(&catalog, &m, &uri).expect_err("garbage is rejected");
+        let err = read_command_page(&catalog, &m, &uri, 0).expect_err("garbage is rejected");
         assert!(
             matches!(err, CommandPageError::Cursor(CursorError::Malformed(_))),
             "garbage is Malformed, got {err:?}"
@@ -3180,7 +3242,8 @@ mod tests {
 
         // A percent-encoded garbage token decodes and is still malformed.
         let uri = command_page_uri_continuation(sid.as_str(), "not a \"cursor\"");
-        let err = read_command_page(&catalog, &m, &uri).expect_err("encoded garbage is rejected");
+        let err =
+            read_command_page(&catalog, &m, &uri, 0).expect_err("encoded garbage is rejected");
         assert!(
             matches!(err, CommandPageError::Cursor(CursorError::Malformed(_))),
             "encoded garbage is Malformed, got {err:?}"

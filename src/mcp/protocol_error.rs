@@ -618,11 +618,33 @@ pub fn bound_error_response(mut error_data: ErrorData, budget: usize) -> ErrorDa
     error_data
 }
 
-/// The final serialized-size backstop using the module's
-/// [`ERROR_RESPONSE_BUDGET`]. The handlers call this after [`map`] so no error
-/// response can exceed the 32 KiB cap, even if an input cap is bypassed.
-pub fn bound_error(error_data: ErrorData) -> ErrorData {
-    bound_error_response(error_data, ERROR_RESPONSE_BUDGET)
+/// The serialized-byte budget for the `error` object itself once the echoed
+/// request `id` is accounted for (issue #205): the full [`ERROR_RESPONSE_BUDGET`]
+/// minus the exact wire bytes the request `id` contributes to the frame.
+///
+/// The JSON-RPC codec echoes the request `id` into *every* response frame —
+/// including error frames — so a long or escape-dense string `id` consumes part
+/// of the 32 KiB cap that the `error` object would otherwise have. Subtracting
+/// the id's serialized size keeps the complete error frame (skeleton, echoed id,
+/// and `error` object) under [`MAX_RESPONSE_BYTES`]. `saturating_sub` floors the
+/// budget at zero for an id so large that not even an empty `error` object could
+/// fit; [`bound_error_response`] then truncates the `error` object to that
+/// (possibly zero) budget, so the frame stays bounded instead of over-running.
+pub fn error_response_budget(id_wire_bytes: usize) -> usize {
+    ERROR_RESPONSE_BUDGET.saturating_sub(id_wire_bytes)
+}
+
+/// The final serialized-size backstop, accounting for the echoed request `id`'s
+/// serialized wire bytes (issue #205). The handlers call this after [`map`] so no
+/// error response can exceed the 32 KiB cap, even if an input cap is bypassed or
+/// the request `id` is large.
+///
+/// `id_wire_bytes` is the exact serialized size of the request `id` as the codec
+/// will echo it (see `request_id_wire_bytes` in the parent module). Passing `0`
+/// reproduces the pre-#205 accounting for callers with no id to account for (the
+/// offline / unit-test dispatch seams).
+pub fn bound_error(error_data: ErrorData, id_wire_bytes: usize) -> ErrorData {
+    bound_error_response(error_data, error_response_budget(id_wire_bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -980,12 +1002,53 @@ mod tests {
             "x".repeat(100_000),
             Some(serde_json::json!({ "note": "x".repeat(100_000) })),
         );
-        let bounded = bound_error(err);
+        let bounded = bound_error(err, 0);
         let serialized = serde_json::to_vec(&bounded).unwrap().len();
         assert!(
             serialized <= ERROR_RESPONSE_BUDGET,
             "a pathological error must be brought under the cap, got {} bytes",
             serialized,
+        );
+    }
+
+    /// issue #205: the error budget subtracts the echoed request id's wire bytes
+    /// so the complete error frame — skeleton, echoed id, and `error` object —
+    /// stays under the 32 KiB cap even for a large string id.
+    #[test]
+    fn error_response_budget_subtracts_the_id_wire_bytes() {
+        // No id: the full budget, matching the pre-#205 accounting.
+        assert_eq!(error_response_budget(0), ERROR_RESPONSE_BUDGET);
+        // A numeric-scale id trims the budget by exactly its wire bytes.
+        assert_eq!(
+            error_response_budget(20),
+            ERROR_RESPONSE_BUDGET - 20,
+            "a numeric id's budget must be reduced by its serialized size",
+        );
+        // An id larger than the whole budget floors at zero (never underflows).
+        assert_eq!(error_response_budget(ERROR_RESPONSE_BUDGET + 1), 0);
+        assert_eq!(error_response_budget(usize::MAX), 0);
+    }
+
+    /// issue #205: an over-budget error under a reduced (id-aware) budget is
+    /// still brought under that budget by the same truncation backstop.
+    #[test]
+    fn bound_error_respects_a_reduced_id_aware_budget() {
+        let huge = serde_json::Value::String("a".repeat(200_000));
+        let err = ErrorData::new(ErrorCode::INVALID_PARAMS, "an error", Some(huge));
+        // A small id shrinks the budget; the backstop still fits the object.
+        let id_wire = 6_000;
+        let budget = error_response_budget(id_wire);
+        let bounded = bound_error(err, id_wire);
+        let serialized = serde_json::to_vec(&bounded).unwrap().len();
+        assert!(
+            serialized <= budget,
+            "the id-aware budget must bound the error object, got {serialized} > {budget} bytes",
+        );
+        // And the complete frame (skeleton + id + error) stays under the cap.
+        let frame = 31 + id_wire + serialized;
+        assert!(
+            frame <= MAX_RESPONSE_BYTES,
+            "the complete error frame must fit the cap, got {frame} bytes",
         );
     }
 }
