@@ -38,23 +38,6 @@
 //!   the catalog's full key list in catalog order; a zero-limit request yields an
 //!   empty page that still carries its continuation.
 //!
-//! # The response boundary (issue #201)
-//!
-//! The root catalog's page is bounded by the *wire* form, not the inner JSON:
-//! the escaped serialized payload — the exact bytes `contents[].text` carries —
-//! plus the fixed [`CATALOG_ENVELOPE_BYTES`] frame envelope must stay within
-//! [`MAX_RESPONSE_BYTES`]. [`catalog_resource_view`] fills the page greedily
-//! against that envelope-subtracted budget, so the requested count limit is a
-//! page-size cap the corpus's own text can shrink: an entry that would push the
-//! frame over the cap stops the fill, and the page's continuation is recomputed
-//! from the entries actually returned (minted at `start + fit`, the first key
-//! this page did not carry), so following the returned URIs reproduces the full
-//! inventory with no skips, duplicates, or repeated pages. A page whose very
-//! first entry exceeds the budget routes the client to the dedicated
-//! command-catalog page when that route can advance at the offset, and otherwise
-//! surfaces a bounded typed error — never an over-cap frame, never a dead-end
-//! URI, never a silent drop.
-//!
 //! # Design decisions
 //!
 //! * **Concrete URIs, never inferred (AC1).** The catalog resource *advertises*
@@ -908,7 +891,7 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
 /// capped at [`MAX_IDENTIFIER_BYTES`] by the handler boundary's identifier cap
 /// before this read runs, and the URI parser's charset gate
 /// ([`parse_command_page_uri`]) rejects every character whose JSON escaping
-/// would expand it — a control or format character, a `"`, or a `\` — before
+/// would expand it — a Cc control character, a `"`, or a `\` — before
 /// the read runs, so every URI that reaches this point escapes to itself and
 /// contributes at most [`MAX_IDENTIFIER_BYTES`] bytes. Subtracting this
 /// envelope from [`MAX_RESPONSE_BYTES`] yields the payload budget every
@@ -1018,7 +1001,7 @@ struct CommandPageUri {
 /// `rust-docs://snapshots/{snapshot}/commands[?cursor=<percent-encoded-token>]`.
 ///
 /// Rejections (all [`CommandPageError::MalformedUri`], never a panic): a
-/// character the charset gate rejects — a control or format character
+/// character the charset gate rejects — a Cc control character
 /// ([`char::is_control`]) or a `"`/`\` that JSON escaping would expand (the
 /// #200 F-1 gate, so the echoed URI always escapes to itself); a missing or
 /// extra prefix; a snapshot id that fails the [`SnapshotId`] grammar; any base
@@ -1043,12 +1026,11 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
     //    arithmetic ([`COMMAND_PAGE_ENVELOPE_BYTES`]) would be unsound —
     //    serde_json expands a C0 control to a short or `\u00XX` escape (up to
     //    six bytes) and a `"`/`\` to two. The gate rejects the whole
-    //    [`char::is_control`] set (the C0/C1 controls and the format
-    //    characters) plus those two; a server-issued command-page URI never
-    //    carries any of them (its token is fully percent-encoded), so the
-    //    gate rejects only crafted input. A raw space is deliberately *not*
-    //    rejected: it is escaping-neutral, so it cannot grow the echoed URI
-    //    past the cap.
+    //    [`char::is_control`] set (the C0/C1 control characters) plus those
+    //    two; a server-issued command-page URI never carries any of them (its
+    //    token is fully percent-encoded), so the gate rejects only crafted
+    //    input. A raw space is deliberately *not* rejected: it is
+    //    escaping-neutral, so it cannot grow the echoed URI past the cap.
     if uri.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err(malformed(uri));
     }
@@ -1106,7 +1088,7 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
 pub enum CommandPageError {
     /// The URI is not of the exact canonical form
     /// `rust-docs://snapshots/{snapshot}/commands[?cursor=<token>]` — a
-    /// character the charset gate rejects (a control or format character, a
+    /// character the charset gate rejects (a Cc control character, a
     /// `"`, or a `\`), a missing or extra prefix, a non-`commands` segment, a
     /// fragment, a second `?`, a duplicate or unknown query key, a missing
     /// `=`, an empty value, an invalid percent-escape, or a non-UTF-8 decode.
@@ -2396,7 +2378,7 @@ mod tests {
     #[test]
     fn the_command_page_parser_rejects_characters_that_would_expand_under_escaping() {
         // #200 F-1: the charset gate. Every character the gate rejects — the
-        // control/format set and the two characters JSON escaping expands —
+        // Cc control set and the two characters JSON escaping expands —
         // is a typed `MalformedUri`, whether it rides in the cursor value
         // (the review's attack shape), the snapshot id, or the base segment.
         // A crafted URI carrying them used to parse and be echoed, and each
