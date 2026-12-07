@@ -165,7 +165,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
     // (1) list_sources returns all eight source ids in registry order.
     let list = complete(
         server
-            .dispatch_call(call("list_sources", &[]), Some(&version))
+            .dispatch_call(call("list_sources", &[]), Some(&version), 0)
             .await,
         "list_sources",
     );
@@ -236,6 +236,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
                         ],
                     ),
                     Some(&version),
+                    0,
                 )
                 .await,
             &ctx,
@@ -265,6 +266,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
             .dispatch_call(
                 call("get_api_checklist", &[("category", json!("Naming"))]),
                 Some(&version),
+                0,
             )
             .await,
         "get_api_checklist",
@@ -295,6 +297,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
                     )],
                 ),
                 Some(&version),
+                0,
             )
             .await,
         "get_section",
@@ -314,6 +317,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
             .dispatch_call(
                 call("get_command_guidance", &[("command", json!("cargo build"))]),
                 Some(&version),
+                0,
             )
             .await,
         "get_command_guidance",
@@ -341,6 +345,7 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
             .dispatch_read(
                 ReadResourceRequestParams::new("rust-docs://catalog"),
                 Some(&version),
+                0,
             )
             .await,
         "catalog resource",
@@ -354,7 +359,11 @@ async fn assembled_surface_serves_offline_without_network_or_sync() {
     );
     let section_resource = resource_text(
         server
-            .dispatch_read(ReadResourceRequestParams::new(&section_uri), Some(&version))
+            .dispatch_read(
+                ReadResourceRequestParams::new(&section_uri),
+                Some(&version),
+                0,
+            )
             .await,
         "section resource",
     );
@@ -387,6 +396,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
         .dispatch_call(
             call("get_command_guidance", &[("command", json!("cargo build"))]),
             Some(&version),
+            0,
         )
         .await;
     assert!(
@@ -399,6 +409,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
                 "rust-docs://snapshots/{snapshot_id}/sections/api-guidelines/about#rust-api-guidelines"
             )),
             Some(&version),
+            0,
         )
         .await;
     assert!(
@@ -422,6 +433,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
             .dispatch_call(
                 call("get_command_guidance", &[("command", json!(bad))]),
                 Some(&version),
+                0,
             )
             .await
             .expect_err("a shell-operator key must be refused, never executed");
@@ -435,6 +447,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
                 .dispatch_call(
                     call("get_command_guidance", &[("command", json!(bad))]),
                     Some(&version),
+                    0,
                 )
                 .await
                 .is_ok(),
@@ -484,7 +497,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
     ];
     for (uri, expected_code) in forged {
         let err = server
-            .dispatch_read(ReadResourceRequestParams::new(&**uri), Some(&version))
+            .dispatch_read(ReadResourceRequestParams::new(&**uri), Some(&version), 0)
             .await
             .expect_err("a caller-forged resource URI must be refused, never read");
         assert_eq!(
@@ -494,7 +507,7 @@ async fn adversarial_inputs_are_refused_never_executed_fetched_or_read() {
         // The same URI never produces a result: it was refused, not read.
         assert!(
             !server
-                .dispatch_read(ReadResourceRequestParams::new(&**uri), Some(&version))
+                .dispatch_read(ReadResourceRequestParams::new(&**uri), Some(&version), 0)
                 .await
                 .is_ok(),
             "the forged URI {uri} never produces a resource: it was refused"

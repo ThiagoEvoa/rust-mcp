@@ -68,7 +68,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, ErrorCode, Implementation, ListResourcesResult,
         ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
+        ReadResourceResult, RequestId, ResourceContents, ServerCapabilities, ServerConfig,
     },
     service::{RequestContext, RunningService},
 };
@@ -159,6 +159,58 @@ pub mod schema;
 #[cfg(test)]
 mod offline_boundaries;
 
+/// The stdio frame-policy handle pair the `serve` driver installs into the
+/// handler (issue #205).
+///
+/// The JSON-RPC codec echoes the request `id` into *every* response frame, so
+/// an id whose serialized wire bytes leave less than [`FRAME_FLOOR_BYTES`] of
+/// room under [`MAX_RESPONSE_BYTES`] can never yield a compliant, correctly
+/// correlated reply — whatever the payload. When the handler's frame-floor
+/// gate refuses such a request, it signals `shutdown_tx`; the driver's watcher
+/// task wakes, cancels the service loop, and once the loop has drained and the
+/// transport is closed, the driver marks `cleared_rx` so the blocked handler
+/// wakes and returns its typed refusal into the now-dead response channel —
+/// the bytes never reach stdout.
+///
+/// The offline / unit-test surface installs no policy
+/// ([`DocsServer::with_snapshot`] leaves it `None`), where the gate answers an
+/// oversized id with an immediate typed refusal instead of a transport
+/// shutdown.
+///
+/// [`FRAME_FLOOR_BYTES`]: crate::mcp::resources::FRAME_FLOOR_BYTES
+/// [`MAX_RESPONSE_BYTES`]: crate::pagination::MAX_RESPONSE_BYTES
+#[derive(Clone, Debug)]
+struct FramePolicy {
+    /// Flipped by the handler to signal a frame-floor refusal to the driver.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// Marked `true` by the driver once the transport is closed; the handler
+    /// waits on it before returning its (never-flushed) typed refusal.
+    cleared_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// The fixed, bounded message the frame-floor gate refuses with (issue #205).
+/// Fixed by construction — it echoes no user input — so it needs no
+/// [`protocol_error::bound_error`] accounting of its own; the refusal is either
+/// returned in-process (offline) or dropped by the dead transport channel
+/// (served), never serialized onto stdout.
+const FRAME_FLOOR_REFUSAL: &str = "the request id is too large to fit a bounded response frame; retry with a shorter or numeric request id";
+
+/// The exact serialized size, in bytes, of a request `id` as the SDK's JSON-RPC
+/// codec echoes it into every response frame (issue #205).
+///
+/// The codec serializes the `id` with `serde_json`, so measuring the same value
+/// with `serde_json::to_string` yields the exact wire bytes the frame carries:
+/// a JSON number for a numeric id, or a fully escaped JSON string — quotes as
+/// `\"`, backslashes as `\\`, and so on — for a string id. Both
+/// [`RequestId`] variants serialize infallibly, but a serialization failure is
+/// reported as `usize::MAX` so budget arithmetic fails *conservatively* (the
+/// frame is refused) rather than under-counting the id.
+fn request_id_wire_bytes(id: &RequestId) -> usize {
+    serde_json::to_string(id)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
 /// The documentation MCP server handler.
 ///
 /// It owns the single immutable snapshot (plan §5) it serves for its entire
@@ -183,6 +235,11 @@ pub struct DocsServer {
     /// O(corpus) on every call. `Arc` keeps a handler `Clone` cheap: a clone
     /// shares the same index rather than rebuilding it.
     index: Arc<SectionIndex>,
+    /// The stdio frame policy the `serve` driver installs (issue #205): the
+    /// watch-handle pair that turns a frame-floor refusal into a transport
+    /// refusal. `None` on the offline / unit-test surface, where the gate
+    /// answers an oversized id with an immediate typed refusal.
+    frame_policy: Option<FramePolicy>,
 }
 
 impl DocsServer {
@@ -250,6 +307,74 @@ impl DocsServer {
             catalog,
             index,
             threshold: StaleThreshold::default(),
+            frame_policy: None,
+        }
+    }
+
+    /// Install the stdio frame policy (issue #205). Private to the module:
+    /// only [`serve_stdio`] builds the driver's watch-handle pair; every other
+    /// caller (the offline fallbacks and the unit tests) keeps
+    /// `frame_policy: None`, where the frame-floor gate answers an oversized id
+    /// with an immediate typed refusal instead of a transport shutdown.
+    fn with_frame_policy(mut self, frame_policy: FramePolicy) -> Self {
+        self.frame_policy = Some(frame_policy);
+        self
+    }
+
+    /// The frame-floor gate (issue #205): refuse a request whose echoed `id`
+    /// leaves too little room under `crate::pagination::MAX_RESPONSE_BYTES` for
+    /// *any* compliant, correctly correlated reply, whatever the payload.
+    ///
+    /// The gate runs at the top of every catalog-surface dispatch
+    /// (`ServerHandler::list_resources`, [`DocsServer::dispatch_call`],
+    /// [`DocsServer::dispatch_read`]), before any catalog read. The floor is
+    /// `crate::mcp::resources::FRAME_FLOOR_BYTES` — the envelope of the
+    /// *largest* bounded catalog reply (the command-page frame) — so passing the
+    /// gate guarantees a correctly correlated reply of at least the
+    /// metadata-only page can fit; the payload budgets then trim to whatever
+    /// room is left.
+    ///
+    /// # Refusal policy
+    ///
+    /// On the offline / unit-test surface (`frame_policy: None`) the refusal is
+    /// an immediate typed [`ErrorData`] — the in-process caller sees it
+    /// directly. On the served surface the handler owns a live transport whose
+    /// codec would echo the oversized id into *every* frame, so the refusal
+    /// instead signals the driver's watcher ([`FramePolicy::shutdown_tx`]) and
+    /// **blocks** until the driver confirms the transport is closed
+    /// ([`FramePolicy::cleared_rx`]): the typed refusal is then returned into
+    /// the now-dead response channel and its bytes never reach stdout. The
+    /// message is fixed by construction (it echoes no user input), so the
+    /// refusal needs no `bound_error` accounting of its own.
+    async fn enforce_frame_floor(&self, id_wire_bytes: usize) -> Result<(), ErrorData> {
+        if id_wire_bytes.saturating_add(crate::mcp::resources::FRAME_FLOOR_BYTES)
+            <= crate::pagination::MAX_RESPONSE_BYTES
+        {
+            return Ok(());
+        }
+        // The id leaves less than the smallest compliant reply's envelope: no
+        // payload can rescue this frame. Build the fixed, bounded refusal once.
+        let refusal = ErrorData::new(ErrorCode::INVALID_PARAMS, FRAME_FLOOR_REFUSAL, None);
+        match &self.frame_policy {
+            // Offline / unit-test surface: answer immediately.
+            None => Err(refusal),
+            // Served surface: signal the driver to shut the transport down,
+            // then block until it confirms closure, so the refusal is returned
+            // into the dead channel rather than serialized onto stdout.
+            Some(policy) => {
+                let _ = policy.shutdown_tx.send(true);
+                // Clone the receiver so the wait does not borrow `self` across
+                // the await; the driver's `cleared_tx` lives until after the
+                // service task ends, and its drop (if it ever ended without
+                // sending) breaks the wait too.
+                let mut cleared = policy.cleared_rx.clone();
+                while !*cleared.borrow_and_update() {
+                    if cleared.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Err(refusal)
+            }
         }
     }
 }
@@ -327,12 +452,19 @@ impl ServerHandler for DocsServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         let version = context.protocol_version();
+        // issue #205: the frame-floor gate — the echoed request id is accounted
+        // before any page is read, so an id that leaves too little room for any
+        // compliant reply is refused here rather than emitted as an over-cap
+        // frame. The gate's refusal is uniform across the catalog surface; the
+        // inventory payload itself keeps its existing (id-independent) bounds.
+        let id_wire_bytes = request_id_wire_bytes(&context.id);
+        self.enforce_frame_floor(id_wire_bytes).await?;
         // #172: read the request's continuation cursor and cap it at the handler
         // boundary — an over-long cursor is a bounded `INVALID_PARAMS` before it is
         // decoded (mirrors the tool-call cursor cap in `dispatch_call`).
         let cursor = request.as_ref().and_then(|request| request.cursor.clone());
         if let Some(cursor) = &cursor {
-            cap_identifier("cursor", cursor, version.as_ref())?;
+            cap_identifier("cursor", cursor, version.as_ref(), id_wire_bytes)?;
         }
         // Page the active snapshot's section resources. A malformed or foreign
         // cursor is a typed `INVALID_PARAMS` through the [048] `ProtocolError`
@@ -342,7 +474,7 @@ impl ServerHandler for DocsServer {
             None,
             cursor.as_deref(),
         )
-        .map_err(|error| bounded_map(error, version.as_ref()))?;
+        .map_err(|error| bounded_map(error, version.as_ref(), id_wire_bytes))?;
 
         // The catalog resource leads the first page only (a fresh discovery, no
         // cursor); a continuation page carries section resources alone. Every
@@ -371,7 +503,15 @@ impl ServerHandler for DocsServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let version = context.protocol_version();
-        self.dispatch_call(request, version.as_ref()).await
+        // issue #205: measure the echoed request id's exact wire bytes here, at
+        // the one seam that has the `RequestContext`; the dispatch/budget layer
+        // below takes the plain byte count.
+        self.dispatch_call(
+            request,
+            version.as_ref(),
+            request_id_wire_bytes(&context.id),
+        )
+        .await
     }
 
     /// Route a `read_resource` request to the catalog or section resource view
@@ -382,7 +522,14 @@ impl ServerHandler for DocsServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let version = context.protocol_version();
-        self.dispatch_read(request, version.as_ref()).await
+        // issue #205: measure the echoed request id's exact wire bytes here (see
+        // `call_tool`); the dispatch/budget layer takes the plain byte count.
+        self.dispatch_read(
+            request,
+            version.as_ref(),
+            request_id_wire_bytes(&context.id),
+        )
+        .await
     }
 }
 
@@ -402,25 +549,33 @@ impl ServerHandler for DocsServer {
 /// [`dispatch_read`]) so an over-long input is rejected *before* it reaches a
 /// handler's not-found mapping, and never echoes into an over-cap error response
 /// (#154). The rejection carries a bounded preview plus the original byte
-/// length, not the full input.
+/// length, not the full input. `id_wire_bytes` is the exact serialized size of
+/// the echoed request id (issue #205), subtracted from the error budget so the
+/// rejection frame — skeleton plus echoed id plus `error` object — stays under
+/// the cap.
 fn cap_identifier(
     field: &'static str,
     value: &str,
     version: Option<&rmcp::model::ProtocolVersion>,
+    id_wire_bytes: usize,
 ) -> Result<(), ErrorData> {
-    protocol_error::check_identifier(field, value)
-        .map_err(|error| protocol_error::bound_error(protocol_error::map(error, version)))
+    protocol_error::check_identifier(field, value).map_err(|error| {
+        protocol_error::bound_error(protocol_error::map(error, version), id_wire_bytes)
+    })
 }
 
 /// Map an internal retrieval error to a version-aware, size-bounded
 /// [`ErrorData`]: the version-aware code upgrade ([`protocol_error::map`]) then
 /// the final serialized-size backstop ([`protocol_error::bound_error`]), so no
 /// error response can exceed the 32 KiB cap even if an input cap is bypassed.
+/// `id_wire_bytes` is the exact serialized size of the echoed request id
+/// (issue #205), subtracted from the error budget for the same reason.
 fn bounded_map<E: protocol_error::ProtocolError>(
     error: E,
     version: Option<&rmcp::model::ProtocolVersion>,
+    id_wire_bytes: usize,
 ) -> ErrorData {
-    protocol_error::bound_error(protocol_error::map(error, version))
+    protocol_error::bound_error(protocol_error::map(error, version), id_wire_bytes)
 }
 
 impl DocsServer {
@@ -437,11 +592,22 @@ impl DocsServer {
     /// ([`crate::offline_boundaries`]) can drive adversarial inputs through this
     /// exact boundary in-process. It is the public tool boundary the `serve`
     /// handler dispatches; nothing outside the crate can reach it.
+    ///
+    /// `id_wire_bytes` is the exact serialized size of the echoed request id
+    /// (issue #205): it feeds the frame-floor gate at the top and the
+    /// id-aware error accounting at every rejection site, so no response frame
+    /// this seam produces can exceed the cap. Offline / unit-test callers pass
+    /// `0`, reproducing the pre-#205 accounting.
     pub(crate) async fn dispatch_call(
         &self,
         request: CallToolRequestParams,
         version: Option<&rmcp::model::ProtocolVersion>,
+        id_wire_bytes: usize,
     ) -> Result<CallToolResponse, ErrorData> {
+        // issue #205: the frame-floor gate — refuse a request whose echoed id
+        // leaves too little room for any compliant, correctly correlated reply
+        // before any catalog read runs.
+        self.enforce_frame_floor(id_wire_bytes).await?;
         let as_of = Instant::from_system_time(std::time::SystemTime::now());
         let args = request.arguments.unwrap_or_default();
         let result = match request.name.as_ref() {
@@ -450,33 +616,41 @@ impl DocsServer {
                 // manifest snapshot, so there is no user-controlled string to cap.
                 let resp =
                     crate::mcp::list_sources::response(&self.manifest, as_of, self.threshold)
-                        .map_err(|e| bounded_map(e, version))?;
-                crate::mcp::list_sources::result(&resp).map_err(|e| bounded_map(e, version))?
+                        .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
+                crate::mcp::list_sources::result(&resp)
+                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
             }
             crate::mcp::search_docs::TOOL_NAME => {
-                let req =
-                    self.parse_args::<crate::mcp::schema::SearchDocsRequest>("search_docs", &args)?;
+                let req = self.parse_args::<crate::mcp::schema::SearchDocsRequest>(
+                    "search_docs",
+                    &args,
+                    id_wire_bytes,
+                )?;
                 // #154: cap the user-controlled strings at the boundary. The query
                 // is also bounded by the search layer's byte limit; capping it here
                 // rejects an over-long query before it is echoed into any error.
-                cap_identifier("query", &req.query, version)?;
+                cap_identifier("query", &req.query, version, id_wire_bytes)?;
                 if let Some(source) = &req.source {
-                    cap_identifier("source", source, version)?;
+                    cap_identifier("source", source, version, id_wire_bytes)?;
                 }
                 if let Some(cursor) = &req.cursor {
-                    cap_identifier("cursor", cursor, version)?;
+                    cap_identifier("cursor", cursor, version, id_wire_bytes)?;
                 }
                 let resp =
                     crate::mcp::search_docs::search_indexed(&self.index, &self.manifest, &req)
-                        .map_err(|e| bounded_map(e, version))?;
-                crate::mcp::search_docs::result(&resp).map_err(|e| bounded_map(e, version))?
+                        .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
+                crate::mcp::search_docs::result(&resp)
+                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
             }
             crate::mcp::get_section::TOOL_NAME => {
-                let req =
-                    self.parse_args::<crate::mcp::schema::GetSectionRequest>("get_section", &args)?;
-                cap_identifier("section_id", &req.section_id, version)?;
+                let req = self.parse_args::<crate::mcp::schema::GetSectionRequest>(
+                    "get_section",
+                    &args,
+                    id_wire_bytes,
+                )?;
+                cap_identifier("section_id", &req.section_id, version, id_wire_bytes)?;
                 if let Some(cursor) = &req.cursor {
-                    cap_identifier("cursor", cursor, version)?;
+                    cap_identifier("cursor", cursor, version, id_wire_bytes)?;
                 }
                 let resp = crate::mcp::get_section::get_section_indexed(
                     &self.index,
@@ -485,36 +659,40 @@ impl DocsServer {
                     as_of,
                     self.threshold,
                 )
-                .map_err(|e| bounded_map(e, version))?;
-                crate::mcp::get_section::result(&resp).map_err(|e| bounded_map(e, version))?
+                .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
+                crate::mcp::get_section::result(&resp)
+                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
             }
             crate::mcp::get_api_checklist::TOOL_NAME => {
                 let req = self.parse_args::<crate::mcp::schema::GetApiChecklistRequest>(
                     "get_api_checklist",
                     &args,
+                    id_wire_bytes,
                 )?;
                 if let Some(category) = &req.category {
-                    cap_identifier("category", category, version)?;
+                    cap_identifier("category", category, version, id_wire_bytes)?;
                 }
                 if let Some(cursor) = &req.cursor {
-                    cap_identifier("cursor", cursor, version)?;
+                    cap_identifier("cursor", cursor, version, id_wire_bytes)?;
                 }
                 let resp = crate::mcp::get_api_checklist::checklist_indexed(
                     &self.index,
                     &self.manifest,
                     &req,
                 )
-                .map_err(|e| bounded_map(e, version))?;
-                crate::mcp::get_api_checklist::result(&resp).map_err(|e| bounded_map(e, version))?
+                .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
+                crate::mcp::get_api_checklist::result(&resp)
+                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
             }
             crate::mcp::get_command_guidance::TOOL_NAME => {
                 let req = self.parse_args::<crate::mcp::schema::GetCommandGuidanceRequest>(
                     "get_command_guidance",
                     &args,
+                    id_wire_bytes,
                 )?;
-                cap_identifier("command", &req.command, version)?;
+                cap_identifier("command", &req.command, version, id_wire_bytes)?;
                 if let Some(cursor) = &req.cursor {
-                    cap_identifier("cursor", cursor, version)?;
+                    cap_identifier("cursor", cursor, version, id_wire_bytes)?;
                 }
                 let resp = crate::mcp::get_command_guidance::get_command_guidance_indexed(
                     &self.index,
@@ -524,20 +702,24 @@ impl DocsServer {
                     as_of,
                     self.threshold,
                 )
-                .map_err(|e| bounded_map(e, version))?;
+                .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
                 crate::mcp::get_command_guidance::result(&resp)
-                    .map_err(|e| bounded_map(e, version))?
+                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
             }
             other => {
                 // #154: the unknown-tool name is user-controlled and is echoed in
                 // the message, so apply the final serialized-size backstop to the
                 // `METHOD_NOT_FOUND` error too — an over-long tool name must not
-                // produce an over-cap error response.
-                return Err(protocol_error::bound_error(ErrorData::new(
-                    ErrorCode::METHOD_NOT_FOUND,
-                    format!("unknown tool: {other}"),
-                    None,
-                )));
+                // produce an over-cap error response. issue #205: the echoed
+                // request id is accounted for the same way.
+                return Err(protocol_error::bound_error(
+                    ErrorData::new(
+                        ErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown tool: {other}"),
+                        None,
+                    ),
+                    id_wire_bytes,
+                ));
             }
         };
         Ok(result.into())
@@ -556,19 +738,29 @@ impl DocsServer {
     /// assembled-access-boundary tests drive a caller-forged resource URI through
     /// this exact boundary to prove a filesystem path, a URL, or a foreign-
     /// snapshot URI is refused before any read.
+    /// `id_wire_bytes` is the exact serialized size of the echoed request id
+    /// (issue #205): it feeds the frame-floor gate at the top and the id-aware
+    /// error accounting at every rejection site, so no response frame this seam
+    /// produces can exceed the cap. Offline / unit-test callers pass `0`,
+    /// reproducing the pre-#205 accounting.
     pub(crate) async fn dispatch_read(
         &self,
         request: ReadResourceRequestParams,
         version: Option<&rmcp::model::ProtocolVersion>,
+        id_wire_bytes: usize,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        // issue #205: the frame-floor gate — refuse a request whose echoed id
+        // leaves too little room for any compliant, correctly correlated reply
+        // before any catalog read runs.
+        self.enforce_frame_floor(id_wire_bytes).await?;
         let as_of = Instant::from_system_time(std::time::SystemTime::now());
         let uri = request.uri;
         // #154: cap the user-controlled resource URI at the boundary so an
         // over-long URI (e.g. a 40,000-character section id embedded in a
         // `rust-docs://…/sections/…` URI) is rejected before it is echoed into a
         // `MalformedUri`/`MismatchedSnapshot` error, which would otherwise be
-        // over-cap.
-        cap_identifier("uri", &uri, version)?;
+        // over-cap. issue #205: the error accounting subtracts the echoed id.
+        cap_identifier("uri", &uri, version, id_wire_bytes)?;
         let structured = if uri == crate::mcp::resources::CATALOG_URI {
             let view = crate::mcp::resources::catalog_resource_view(
                 &self.manifest,
@@ -577,24 +769,30 @@ impl DocsServer {
                 None,
                 as_of,
                 self.threshold,
+                id_wire_bytes,
             )
-            .map_err(|e| bounded_map(e, version))?;
-            crate::mcp::resources::catalog_resource_result(&view)
-                .map_err(|e| bounded_map(e, version))?
+            .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
+            crate::mcp::resources::catalog_resource_result(&view, id_wire_bytes)
+                .map_err(|e| bounded_map(e, version, id_wire_bytes))?
         } else if crate::mcp::resources::is_command_page_uri(&uri) {
             // #199: a command-catalog page URI — the exact URI the catalog
             // resource advertises (and, when truncated, its concrete
             // `?cursor=` continuation) — is read by the command-page reader,
             // which enforces the byte-bounded page and the typed
             // malformed/foreign-cursor and foreign-snapshot rejections.
-            let view =
-                crate::mcp::resources::read_command_page(&self.catalog, &self.manifest, &uri)
-                    .map_err(|e| bounded_map(e, version))?;
+            // issue #205: the page payload budget subtracts the echoed id.
+            let view = crate::mcp::resources::read_command_page(
+                &self.catalog,
+                &self.manifest,
+                &uri,
+                id_wire_bytes,
+            )
+            .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
             serde_json::to_value(&view).map_err(|e| {
-                protocol_error::bound_error(ErrorData::internal_error(
-                    format!("encode command-catalog page: {e}"),
-                    None,
-                ))
+                protocol_error::bound_error(
+                    ErrorData::internal_error(format!("encode command-catalog page: {e}"), None),
+                    id_wire_bytes,
+                )
             })?
         } else {
             let view = crate::mcp::resources::read_section_resource_indexed(
@@ -604,24 +802,24 @@ impl DocsServer {
                 as_of,
                 self.threshold,
             )
-            .map_err(|e| bounded_map(e, version))?;
+            .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
             // Render the section view as the resource's JSON payload. The
             // `structured_content` is built the same way the [056] resource
             // layer would, so the catalog resource and the section resource
             // share one JSON shape.
             serde_json::to_value(crate::mcp::schema::SectionResourceView { section: view })
                 .map_err(|e| {
-                    protocol_error::bound_error(ErrorData::internal_error(
-                        format!("encode section resource: {e}"),
-                        None,
-                    ))
+                    protocol_error::bound_error(
+                        ErrorData::internal_error(format!("encode section resource: {e}"), None),
+                        id_wire_bytes,
+                    )
                 })?
         };
         let text = serde_json::to_string(&structured).map_err(|e| {
-            protocol_error::bound_error(ErrorData::internal_error(
-                format!("render resource text: {e}"),
-                None,
-            ))
+            protocol_error::bound_error(
+                ErrorData::internal_error(format!("render resource text: {e}"), None),
+                id_wire_bytes,
+            )
         })?;
         Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
             ResourceContents::text(text, uri).with_mime_type("application/json"),
@@ -631,10 +829,15 @@ impl DocsServer {
     /// Deserialize the `call_tool` arguments object into the tool's typed
     /// request struct, surfacing a malformed object as an `INVALID_PARAMS`
     /// protocol error carrying the failing tool's name.
+    ///
+    /// `id_wire_bytes` is the exact serialized size of the echoed request id
+    /// (issue #205), subtracted from the error budget so the rejection frame
+    /// stays under the cap even for a long or escape-dense string id.
     fn parse_args<T: for<'de> serde::Deserialize<'de>>(
         &self,
         tool: &str,
         args: &serde_json::Map<String, serde_json::Value>,
+        id_wire_bytes: usize,
     ) -> Result<T, ErrorData> {
         // #154: route the malformed-args error through the same final
         // serialized-size backstop as every other error-construction site in
@@ -643,11 +846,14 @@ impl DocsServer {
         // backstop is a no-op
         // (`protocol_error::bound_error_response_is_a_noop_for_small_errors`).
         serde_json::from_value(serde_json::Value::Object(args.clone())).map_err(|e| {
-            protocol_error::bound_error(ErrorData::new(
-                ErrorCode::INVALID_PARAMS,
-                format!("the '{tool}' request arguments could not be parsed: {e}"),
-                Some(serde_json::json!({ "tool": tool })),
-            ))
+            protocol_error::bound_error(
+                ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    format!("the '{tool}' request arguments could not be parsed: {e}"),
+                    Some(serde_json::json!({ "tool": tool })),
+                ),
+                id_wire_bytes,
+            )
         })
     }
 }
@@ -675,6 +881,20 @@ impl DocsServer {
 /// end-of-session signal, and wiring an OS signal source is a cross-platform
 /// concern left to task [050]/M4. A comment marks the seam.
 ///
+/// # Frame-floor refusal (issue #205)
+///
+/// The stdio codec echoes the request `id` into *every* response frame, so a
+/// string `id` whose serialized wire bytes leave too little room under the
+/// 32 KiB cap can never yield a compliant, correctly correlated reply. The
+/// handler's frame-floor gate refuses such a request; on the served surface the
+/// refusal must not serialize the oversized id onto stdout, so this driver
+/// installs a [`FramePolicy`]: the handler signals `shutdown_tx`, the watcher
+/// task below cancels the service loop, the loop drains and closes the
+/// transport, and the driver then marks `cleared_tx` so the blocked handler
+/// wakes and returns its typed refusal into the now-dead response channel. The
+/// end reason is [`rmcp::service::QuitReason::Cancelled`], which the `Ok` arm
+/// below still reports as a clean disconnect.
+///
 /// [`AppError::RuntimeStart`]: crate::error::AppError::RuntimeStart
 pub async fn serve_stdio(manifest: SnapshotManifest) -> AppResult<()> {
     tracing::info!("rust-docs-mcp: starting the stdio MCP runtime");
@@ -684,21 +904,62 @@ pub async fn serve_stdio(manifest: SnapshotManifest) -> AppResult<()> {
     // owns, and a startup error must reach the CLI boundary as a typed value.
     let (reader, writer) = rmcp::transport::stdio();
 
+    // issue #205: the frame-policy handshake. `shutdown_tx`/`shutdown_rx` carry
+    // the handler's frame-floor refusal signal to the watcher below;
+    // `cleared_tx`/`cleared_rx` carry the driver's "transport is closed"
+    // confirmation back, releasing a handler blocked in the gate. The handler
+    // keeps the `shutdown_tx` sender and the `cleared_rx` receiver (inside its
+    // `FramePolicy`); the watcher task owns `shutdown_rx`; this function keeps
+    // `cleared_tx`.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (cleared_tx, cleared_rx) = tokio::sync::watch::channel(false);
+
     // Serve the already-selected, immutable snapshot (not the embedded seed), so
     // a freshly `sync`-ed local corpus is what the client actually reads.
     let server: RunningService<RoleServer, DocsServer> = DocsServer::with_snapshot(manifest)
+        .with_frame_policy(FramePolicy {
+            shutdown_tx,
+            cleared_rx,
+        })
         .serve((reader, writer))
         .await
         .map_err(|error| {
             AppError::runtime_start("the stdio transport failed to start", Some(Box::new(error)))
         })?;
 
+    // issue #205: the frame-floor watcher. A handler that refuses an oversized
+    // request id flips `shutdown_tx` and blocks until the transport is closed;
+    // this task wakes on that signal and cancels the service loop. The loop
+    // then drains (its 2-second `Cancelled` drain is stretched by the blocked
+    // handler holding its response-channel clone), closes the transport, and
+    // ends — after which `waiting()` below resolves and the driver marks
+    // `cleared_tx`, releasing the handler into the dead channel.
+    let cancellation = server.cancellation_token();
+    tokio::spawn(async move {
+        let mut shutdown_rx = shutdown_rx;
+        // Check the current value first — the signal may have been sent before
+        // this task was spawned — then wait for changes. A dropped sender (the
+        // handler gone without signalling) also ends the watch.
+        while !*shutdown_rx.borrow_and_update() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        cancellation.cancel();
+    });
+
     // Wait for *natural* end-of-session (transport closure / EOF / error) rather
     // than cancelling a live connection. `waiting()` consumes the running
     // service and resolves when its background task ends; a transport error
     // there is lifted to a startup failure so we never present a crashed
     // runtime as a clean exit.
-    match server.waiting().await {
+    let quit = server.waiting().await;
+    // issue #205: unconditionally release any handler blocked in the
+    // frame-floor gate. The transport is closed by now on every exit path, so a
+    // blocked handler's refusal can never reach the wire; waking it lets the
+    // task finish instead of lingering until process exit.
+    let _ = cleared_tx.send(true);
+    match quit {
         Ok(reason) => {
             tracing::debug!(?reason, "stdio MCP runtime ended on client disconnect");
             Ok(())
@@ -797,7 +1058,18 @@ where
         .thread_name("rust-docs-mcp")
         .build()
         .map_err(|error| AppError::io("building the async runtime for `serve`", error))?;
-    runtime.block_on(future)?;
+    // issue #205: the stdio transport reads stdin through `spawn_blocking`, so a
+    // client that keeps its stdin open — such as one whose oversized request id
+    // the frame-floor gate refuses — can leave that read parked indefinitely.
+    // Dropping the runtime waits for every blocking task to finish, which would
+    // hang the process at exit instead of closing stdout. By the time `block_on`
+    // returns the transport is closed and responses are drained, so no frame
+    // write is in flight; shut the runtime down in the background rather than
+    // waiting on a read that may never complete. The process is about to exit, so
+    // the OS reclaims the parked thread.
+    let outcome = runtime.block_on(future);
+    runtime.shutdown_background();
+    outcome?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -937,7 +1209,7 @@ mod tests {
         let refs: Vec<CallToolResult> = futures_util::future::join_all(
             tool_requests
                 .iter()
-                .map(|req| server.dispatch_call(req.clone(), Some(&version))),
+                .map(|req| server.dispatch_call(req.clone(), Some(&version), 0)),
         )
         .await
         .into_iter()
@@ -954,7 +1226,7 @@ mod tests {
         let n = tool_requests.len() * COPIES;
         let results: Vec<CallToolResult> = futures_util::future::join_all((0..n).map(|i| {
             let req = tool_requests[i % tool_requests.len()].clone();
-            server.dispatch_call(req, Some(&version))
+            server.dispatch_call(req, Some(&version), 0)
         }))
         .await
         .into_iter()
@@ -986,7 +1258,7 @@ mod tests {
         let resource_refs: Vec<String> = futures_util::future::join_all(
             resource_requests
                 .iter()
-                .map(|req| server.dispatch_read(req.clone(), Some(&version))),
+                .map(|req| server.dispatch_read(req.clone(), Some(&version), 0)),
         )
         .await
         .into_iter()
@@ -1006,7 +1278,7 @@ mod tests {
         let rn = resource_requests.len() * COPIES;
         let resource_results: Vec<String> = futures_util::future::join_all((0..rn).map(|i| {
             let req = resource_requests[i % resource_requests.len()].clone();
-            server.dispatch_read(req, Some(&version))
+            server.dispatch_read(req, Some(&version), 0)
         }))
         .await
         .into_iter()
@@ -1049,13 +1321,154 @@ mod tests {
         let call = server.dispatch_call(
             rmcp::model::CallToolRequestParams::new("list_sources"),
             Some(&version),
+            0,
         );
         let read = server.dispatch_read(
             rmcp::model::ReadResourceRequestParams::new("rust-docs://catalog"),
             Some(&version),
+            0,
         );
         assert_send(call);
         assert_send(read);
+    }
+
+    /// issue #205: `request_id_wire_bytes` measures the *exact* serialized size
+    /// the SDK's JSON-RPC codec echoes into every response frame: a JSON number
+    /// for a numeric id, and a fully escaped JSON string — including the
+    /// enclosing quotes — for a string id. Both `RequestId` variants serialize
+    /// infallibly, so the measurement is exact, not an estimate.
+    #[test]
+    fn request_id_wire_bytes_measures_the_exact_serialized_id() {
+        use rmcp::model::RequestId;
+        use std::sync::Arc;
+
+        // A numeric id serializes as its bare digits: no quotes, no escapes.
+        assert_eq!(
+            super::request_id_wire_bytes(&RequestId::Number(42)),
+            2,
+            "the numeric id 42 serializes to two wire bytes"
+        );
+
+        // A plain ASCII string id carries its two enclosing quotes.
+        assert_eq!(
+            super::request_id_wire_bytes(&RequestId::String(Arc::from("abc"))),
+            5,
+            "the string id \"abc\" serializes to five wire bytes (quotes included)"
+        );
+
+        // An escape-dense string id: each `"` becomes `\"` and each `\`
+        // becomes `\\`, so the wire bytes exceed the raw character count — the
+        // exact growth the frame budget must account for.
+        let id = RequestId::String(Arc::from("a\"b\\c"));
+        let wire = super::request_id_wire_bytes(&id);
+        // `"a\"b\\c"` — nine bytes: quote, a, \", b, \\, c, quote.
+        assert_eq!(
+            wire, 9,
+            "the escaped string id serializes to nine wire bytes"
+        );
+        assert_eq!(
+            wire,
+            serde_json::to_string(&id).unwrap().len(),
+            "the measurement is the serialized size itself"
+        );
+    }
+
+    /// issue #205: the frame-floor gate is inclusive at the boundary — an id
+    /// whose wire bytes leave *exactly* the frame floor of room passes, and one
+    /// byte over is refused. The floor is the command-page envelope (the
+    /// largest bounded catalog reply), so passing guarantees at least the
+    /// metadata-only page can fit in a compliant, correctly correlated frame.
+    #[tokio::test]
+    async fn frame_floor_gate_is_inclusive_at_the_boundary() {
+        use crate::mcp::resources::FRAME_FLOOR_BYTES;
+        use crate::pagination::MAX_RESPONSE_BYTES;
+
+        let server = DocsServer::new();
+        // The boundary: id wire bytes + floor == cap passes (saturating
+        // arithmetic keeps the comparison exact at the edge).
+        let boundary = MAX_RESPONSE_BYTES - FRAME_FLOOR_BYTES;
+        assert_eq!(
+            boundary, 28_416,
+            "the gate boundary is fixed by the recorded envelope constants"
+        );
+        assert!(
+            server.enforce_frame_floor(boundary).await.is_ok(),
+            "an id leaving exactly the frame floor of room passes the gate"
+        );
+        let err = server
+            .enforce_frame_floor(boundary + 1)
+            .await
+            .expect_err("one byte over the floor is refused");
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "the gate refusal is a typed INVALID_PARAMS"
+        );
+        assert_eq!(
+            err.message,
+            super::FRAME_FLOOR_REFUSAL,
+            "the refusal message is the fixed, bounded text"
+        );
+    }
+
+    /// issue #205 (offline surface): a dispatch carrying an oversized request-id
+    /// byte count is refused *before any catalog read* with the fixed typed
+    /// refusal — no success, no payload read, no echo of the input. Both
+    /// catalog-surface dispatches gate identically.
+    #[tokio::test]
+    async fn oversized_request_id_is_refused_before_any_catalog_read() {
+        use crate::mcp::resources::FRAME_FLOOR_BYTES;
+        use crate::pagination::MAX_RESPONSE_BYTES;
+        use rmcp::model::RequestId;
+        use std::sync::Arc;
+
+        let server = DocsServer::new();
+        // An id whose wire bytes leave less than the floor: past the gate.
+        let oversized = MAX_RESPONSE_BYTES - FRAME_FLOOR_BYTES + 1;
+
+        let call_err = server
+            .dispatch_call(CallToolRequestParams::new("list_sources"), None, oversized)
+            .await
+            .expect_err("an oversized request id is refused, never served");
+        assert_eq!(call_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(call_err.message, super::FRAME_FLOOR_REFUSAL);
+
+        let read_err = server
+            .dispatch_read(
+                ReadResourceRequestParams::new("rust-docs://catalog"),
+                None,
+                oversized,
+            )
+            .await
+            .expect_err("an oversized request id is refused, never served");
+        assert_eq!(read_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(read_err.message, super::FRAME_FLOOR_REFUSAL);
+
+        // The measured wire bytes of a huge string id feed the same gate: a
+        // 28,417-byte serialized id (e.g. a long escape-dense string) is
+        // refused through the measured path, not just the raw count.
+        let huge = "x".repeat(oversized - 2);
+        let measured = super::request_id_wire_bytes(&RequestId::String(Arc::from(huge.as_str())));
+        assert_eq!(measured, oversized);
+        let err = server
+            .dispatch_call(CallToolRequestParams::new("list_sources"), None, measured)
+            .await
+            .expect_err("the measured huge id is refused too");
+        assert_eq!(err.message, super::FRAME_FLOOR_REFUSAL);
+
+        // One byte under the boundary still serves: the refusal is specific to
+        // the id size, not a blanket failure of the surface.
+        let ok = server
+            .dispatch_call(
+                CallToolRequestParams::new("list_sources"),
+                None,
+                MAX_RESPONSE_BYTES - FRAME_FLOOR_BYTES,
+            )
+            .await;
+        assert!(
+            ok.is_ok(),
+            "an id at the exact boundary still serves the catalog"
+        );
     }
 
     /// issue #175: the section index is built **once**, at snapshot activation
@@ -1106,7 +1519,7 @@ mod tests {
         for req in &ordinary {
             let _ = complete_tool_result(
                 server
-                    .dispatch_call(req.clone(), Some(&version))
+                    .dispatch_call(req.clone(), Some(&version), 0)
                     .await
                     .expect("the ordinary request succeeds"),
                 "ordinary",
@@ -1127,7 +1540,7 @@ mod tests {
         for _ in 0..3 {
             let _ = complete_tool_result(
                 server
-                    .dispatch_call(guidance.clone(), Some(&version))
+                    .dispatch_call(guidance.clone(), Some(&version), 0)
                     .await
                     .expect("the guidance lookup succeeds"),
                 "guidance",
@@ -1150,6 +1563,7 @@ mod tests {
                         &[("command", json!("cargo build")), ("limit", json!(1))],
                     )),
                     Some(&version),
+                    0,
                 )
                 .await
                 .expect("the guidance first page succeeds"),
@@ -1173,7 +1587,7 @@ mod tests {
             ]));
         let _ = complete_tool_result(
             server
-                .dispatch_call(continuation, Some(&version))
+                .dispatch_call(continuation, Some(&version), 0)
                 .await
                 .expect("the guidance continuation succeeds"),
             "guidance continuation",
@@ -1194,7 +1608,7 @@ mod tests {
         for uri in ["rust-docs://catalog", section_uri.as_str()] {
             let _ = resource_text(
                 server
-                    .dispatch_read(ReadResourceRequestParams::new(uri), Some(&version))
+                    .dispatch_read(ReadResourceRequestParams::new(uri), Some(&version), 0)
                     .await
                     .expect("the resource read succeeds"),
                 "resource",
@@ -1228,7 +1642,7 @@ mod tests {
                 tokio::time::sleep(wait).await;
             }
             let response = server
-                .dispatch_call(CallToolRequestParams::new("list_sources"), None)
+                .dispatch_call(CallToolRequestParams::new("list_sources"), None, 0)
                 .await
                 .expect("list sources");
             let result = complete_tool_result(response, "freshness");
