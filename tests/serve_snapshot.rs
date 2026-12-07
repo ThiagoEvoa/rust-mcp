@@ -695,3 +695,156 @@ async fn status_and_mcp_identity_agree_for_the_same_data_dir() {
 
     let _ = server.close_and_read_stderr().await;
 }
+
+// ---------------------------------------------------------------------------
+// Issue #206: a long snapshot id keeps every advertised continuation readable.
+//
+// The old full-form continuation cursor duplicated the snapshot id inside the
+// continuation URI — raw in the path and again inside the serialized cursor —
+// so for a long accepted snapshot id the advertised `next_page_uri` ran past
+// the 4,096-byte identifier cap, and reading that link verbatim was rejected
+// by the same server that advertised it. The compact continuation keeps every
+// advertised link within the cap. This test drives the real binary over stdio
+// against a fixture whose only change is a 2,007-byte snapshot id.
+// ---------------------------------------------------------------------------
+
+/// Follow the catalog's continuation stream from `start_uri`, reading only the
+/// URIs each page returns, and collect every page's command keys in page
+/// order. Every advertised continuation must stay within the identifier cap,
+/// no page URI may repeat (a continuation must always advance), and the walk
+/// must terminate within a bounded page count. Returns the walked keys and the
+/// number of pages visited.
+async fn walk_continuations(server: &mut Server, start_uri: &str) -> (Vec<String>, usize) {
+    /// The per-identifier cap the handler boundary enforces.
+    const MAX_IDENTIFIER_BYTES: usize = 4096;
+    let mut walked: Vec<String> = Vec::new();
+    let mut visited: Vec<String> = Vec::new();
+    let mut pages = 0usize;
+    let mut next_uri = Some(start_uri.to_string());
+    while let Some(uri) = next_uri {
+        assert!(
+            !visited.contains(&uri),
+            "the walk repeats a page URI ({uri}); a continuation must always advance"
+        );
+        visited.push(uri.clone());
+        let response = server.read_resource(&uri).await;
+        assert_eq!(
+            response.get("error"),
+            None,
+            "the page at {uri} must read: {response}"
+        );
+        let contents = response["result"]["contents"]
+            .as_array()
+            .expect("every page returns a contents array");
+        let text = contents[0]["text"].as_str().expect("a JSON text payload");
+        let payload: Value = serde_json::from_str(text).expect("the page text is JSON");
+        let entries = payload["commands"]
+            .as_array()
+            .expect("every page carries its command entries");
+        for entry in entries {
+            walked.push(
+                entry["key"]
+                    .as_str()
+                    .expect("every entry carries its key")
+                    .to_string(),
+            );
+        }
+        pages += 1;
+        next_uri = if payload["truncated"]
+            .as_bool()
+            .expect("every page carries its truncation flag")
+        {
+            let next = payload["next_page_uri"]
+                .as_str()
+                .expect("a truncated page carries the concrete continuation URI");
+            assert!(
+                next.len() <= MAX_IDENTIFIER_BYTES,
+                "the advertised continuation stays within the \
+                 {MAX_IDENTIFIER_BYTES}-byte identifier cap, but was {} bytes: {next}",
+                next.len()
+            );
+            Some(next.to_string())
+        } else {
+            // The final page advertises no continuation in either form.
+            assert!(
+                payload["next_page_uri"].is_null(),
+                "the final page carries no continuation URI: {payload}"
+            );
+            None
+        };
+        assert!(
+            pages <= 64,
+            "the walk must terminate within a bounded page count"
+        );
+    }
+    (walked, pages)
+}
+
+/// #206 (AC1): with a 2,007-byte snapshot id — valid under the id grammar, but
+/// long enough that the old full-form cursor doubled it inside the
+/// continuation URI — every continuation advertised on both the root and the
+/// dedicated catalog paths stays within the 4,096-byte identifier cap and can
+/// be followed to completion: the concatenated page keys reproduce
+/// `list_sources`'s full ordered inventory — no skips, no duplicates, no
+/// repeated pages.
+#[tokio::test]
+async fn a_long_snapshot_id_keeps_advertised_continuations_readable_over_stdio() {
+    // A 2,007-byte id: valid under the id grammar (alphanumeric, no length
+    // bound at acceptance), but twice its length inside the old full-form
+    // continuation URI pushed the concrete URI past the identifier cap.
+    let long_id = "a".repeat(2_007);
+    let data_dir = fresh_data_dir();
+    write_local_snapshot(&data_dir, &long_id);
+
+    let mut server = Server::spawn(&data_dir).await;
+    server.initialize().await;
+
+    // Ground truth: the full ordered inventory and the dedicated page URI
+    // `list_sources` advertises.
+    let list = server.call_tool("list_sources", json!({})).await;
+    assert_eq!(list.get("error"), None, "list_sources must succeed: {list}");
+    let structured = &list["result"]["structuredContent"];
+    assert_eq!(
+        structured["snapshot_id"],
+        json!(long_id),
+        "list_sources names the long-id snapshot"
+    );
+    let inventory: Vec<String> = structured["commands"]
+        .as_array()
+        .expect("list_sources carries the command keys")
+        .iter()
+        .filter_map(|key| key.as_str().map(str::to_string))
+        .collect();
+    assert!(!inventory.is_empty(), "the catalog inventory is non-empty");
+    let catalog_uri = structured["command_catalog_uri"]
+        .as_str()
+        .expect("list_sources names the command-catalog URI")
+        .to_string();
+    assert_eq!(
+        catalog_uri,
+        format!("rust-docs://snapshots/{long_id}/commands"),
+        "the catalog URI carries the long-id snapshot"
+    );
+
+    // Walk both paths — the root catalog and the dedicated command page —
+    // following only the continuation URIs each page returns.
+    for (surface, start) in [
+        ("the root catalog", CATALOG_URI.to_string()),
+        ("the dedicated catalog page", catalog_uri.clone()),
+    ] {
+        let (walked, pages) = walk_continuations(&mut server, &start).await;
+        assert!(
+            pages >= 2,
+            "{surface} must split into at least two pages under the long-id \
+             fixture, got {pages}"
+        );
+        assert_eq!(
+            walked, inventory,
+            "{surface}: following only the returned continuation URIs \
+             concatenates to the full ordered inventory — no skips, no \
+             duplicates, no repeats"
+        );
+    }
+
+    server.close_and_read_stderr().await;
+}
