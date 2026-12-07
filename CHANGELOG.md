@@ -50,6 +50,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The final page carries neither `next_cursor` nor `next_page_uri`.
 
+- **The command-catalog page URI parser rejects characters that JSON escaping
+  would expand** (hardening follow-up to [#199](https://github.com/ThiagoEvoa/rust-mcp/issues/199)
+  and [#200](https://github.com/ThiagoEvoa/rust-mcp/pull/200)). A crafted
+  `resources/read` URI carrying raw control characters — or a `"` or `\` —
+  inside the `?cursor=` component was accepted and echoed, and each such
+  character expands to up to six bytes under JSON escaping, so the documented
+  envelope arithmetic ("the echoed URI's JSON escaping is a no-op") was
+  unsound in principle. The parser now rejects those characters at the grammar
+  boundary as the same typed malformed-URI error the other malformed forms
+  produce (a bounded `INVALID_PARAMS`); no canonical URI carries them, so no
+  valid read is affected, and a trailing raw space — escaping-neutral — still
+  reads. `CommandPageView` also gained a focused output-schema conformance
+  test.
+
 ## [0.1.0] - 2026-11-19
 
 First public source release of `rust-docs-mcp`, a local stdio MCP server that
