@@ -38,6 +38,23 @@
 //!   the catalog's full key list in catalog order; a zero-limit request yields an
 //!   empty page that still carries its continuation.
 //!
+//! # The response boundary (issue #201)
+//!
+//! The root catalog's page is bounded by the *wire* form, not the inner JSON:
+//! the escaped serialized payload — the exact bytes `contents[].text` carries —
+//! plus the fixed [`CATALOG_ENVELOPE_BYTES`] frame envelope must stay within
+//! [`MAX_RESPONSE_BYTES`]. [`catalog_resource_view`] fills the page greedily
+//! against that envelope-subtracted budget, so the requested count limit is a
+//! page-size cap the corpus's own text can shrink: an entry that would push the
+//! frame over the cap stops the fill, and the page's continuation is recomputed
+//! from the entries actually returned (minted at `start + fit`, the first key
+//! this page did not carry), so following the returned URIs reproduces the full
+//! inventory with no skips, duplicates, or repeated pages. A page whose very
+//! first entry exceeds the budget routes the client to the dedicated
+//! command-catalog page when that route can advance at the offset, and otherwise
+//! surfaces a bounded typed error — never an over-cap frame, never a dead-end
+//! URI, never a silent drop.
+//!
 //! # Design decisions
 //!
 //! * **Concrete URIs, never inferred (AC1).** The catalog resource *advertises*
@@ -889,13 +906,14 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
 /// the JSON payload: the JSON-RPC/`contents` skeleton, the `application/json`
 /// MIME type, the frame newline, and the echoed request URI. The echoed URI is
 /// capped at [`MAX_IDENTIFIER_BYTES`] by the handler boundary's identifier cap
-/// before this read runs, and a well-formed command-page URI carries only
-/// URI-safe characters (a validated snapshot id, the literal `commands`
-/// segment, the literal `?cursor=` key, and a percent-encoded token), so its
-/// JSON escaping is a no-op and it contributes at most [`MAX_IDENTIFIER_BYTES`]
-/// bytes. Subtracting this envelope from [`MAX_RESPONSE_BYTES`] yields the
-/// payload budget every candidate page is measured against, so a page that
-/// fits the budget keeps the complete serialized frame under the cap.
+/// before this read runs, and the URI parser's charset gate
+/// ([`parse_command_page_uri`]) rejects every character whose JSON escaping
+/// would expand it — a control or format character, a `"`, or a `\` — before
+/// the read runs, so every URI that reaches this point escapes to itself and
+/// contributes at most [`MAX_IDENTIFIER_BYTES`] bytes. Subtracting this
+/// envelope from [`MAX_RESPONSE_BYTES`] yields the payload budget every
+/// candidate page is measured against, so a page that fits the budget keeps
+/// the complete serialized frame under the cap.
 const COMMAND_PAGE_ENVELOPE_BYTES: usize = 256 + MAX_IDENTIFIER_BYTES;
 
 /// The payload budget every candidate command page is measured against: the
@@ -933,9 +951,12 @@ fn percent_encode(input: &str) -> String {
 /// Strict about `%XX` escapes (each must be a valid hex-digit pair — `to_digit`
 /// parses only ASCII hex digits) and lenient about raw characters (a
 /// well-formed token is fully encoded, so a raw character is either
-/// unreserved or rejected downstream by the cursor parser). A non-UTF-8
-/// decode result is [`None`]: the caller reports a typed malformed URI, never
-/// a panic.
+/// unreserved or rejected downstream by the cursor parser). This leniency is
+/// cap-safe: the caller's charset gate has already rejected every character
+/// whose JSON escaping would expand, so a raw character surviving it cannot
+/// grow the echoed URI past the envelope arithmetic. A non-UTF-8 decode
+/// result is [`None`]: the caller reports a typed malformed URI, never a
+/// panic.
 fn percent_decode(input: &str) -> Option<String> {
     let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
     let mut chars = input.chars();
@@ -997,12 +1018,15 @@ struct CommandPageUri {
 /// `rust-docs://snapshots/{snapshot}/commands[?cursor=<percent-encoded-token>]`.
 ///
 /// Rejections (all [`CommandPageError::MalformedUri`], never a panic): a
-/// missing or extra prefix; a snapshot id that fails the [`SnapshotId`]
-/// grammar; any base segment other than `commands` (including an extra path
-/// segment); a `#` fragment anywhere; a second `?`; a `&`-joined pair (a
-/// duplicate `cursor` key is a duplicate pair); a missing `=`; a key other
-/// than `cursor`; an empty value; an empty decoded token; an invalid
-/// percent-escape; a non-UTF-8 decode result.
+/// character the charset gate rejects — a control or format character
+/// ([`char::is_control`]) or a `"`/`\` that JSON escaping would expand (the
+/// #200 F-1 gate, so the echoed URI always escapes to itself); a missing or
+/// extra prefix; a snapshot id that fails the [`SnapshotId`] grammar; any base
+/// segment other than `commands` (including an extra path segment); a `#`
+/// fragment anywhere; a second `?`; a `&`-joined pair (a duplicate `cursor`
+/// key is a duplicate pair); a missing `=`; a key other than `cursor`; an
+/// empty value; an empty decoded token; an invalid percent-escape; a non-UTF-8
+/// decode result.
 ///
 /// The snapshot binding and the cursor are *not* checked here:
 /// [`read_command_page`] checks the snapshot binding first, then the cursor,
@@ -1014,18 +1038,32 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
             uri: uri.to_string(),
         }
     }
-    // 0. A fragment is never part of a resource URI this server reads.
+    // 0. The charset gate (#200 F-1): every character of an accepted URI must
+    //    JSON-escape to itself, or the echoed-URI term of the envelope
+    //    arithmetic ([`COMMAND_PAGE_ENVELOPE_BYTES`]) would be unsound —
+    //    serde_json expands a C0 control to a short or `\u00XX` escape (up to
+    //    six bytes) and a `"`/`\` to two. The gate rejects the whole
+    //    [`char::is_control`] set (the C0/C1 controls and the format
+    //    characters) plus those two; a server-issued command-page URI never
+    //    carries any of them (its token is fully percent-encoded), so the
+    //    gate rejects only crafted input. A raw space is deliberately *not*
+    //    rejected: it is escaping-neutral, so it cannot grow the echoed URI
+    //    past the cap.
+    if uri.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err(malformed(uri));
+    }
+    // 1. A fragment is never part of a resource URI this server reads.
     if uri.contains('#') {
         return Err(malformed(uri));
     }
-    // 1. The exact prefix; the snapshot id is URI-safe (no `/`), so the first
+    // 2. The exact prefix; the snapshot id is URI-safe (no `/`), so the first
     //    `/` ends it.
     let rest = uri
         .strip_prefix(SECTION_RESOURCE_PREFIX)
         .ok_or_else(|| malformed(uri))?;
     let (snapshot_part, tail) = rest.split_once('/').ok_or_else(|| malformed(uri))?;
     let snapshot_id = SnapshotId::from_str(snapshot_part).map_err(|_| malformed(uri))?;
-    // 2. The base segment is exactly `commands`, optionally carrying a
+    // 3. The base segment is exactly `commands`, optionally carrying a
     //    `?cursor=` query. Any other tail (a second path segment, a
     //    `sections/` segment, …) is not the form.
     let (base, query) = match tail.split_once('?') {
@@ -1035,7 +1073,7 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
     if base != "commands" {
         return Err(malformed(uri));
     }
-    // 3. The query is exactly one `cursor=<percent-encoded-token>` pair: no
+    // 4. The query is exactly one `cursor=<percent-encoded-token>` pair: no
     //    second `?`, no `&`-joined pair, a non-empty value that decodes
     //    strictly to a non-empty token.
     let cursor_token = match query {
@@ -1068,10 +1106,11 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
 pub enum CommandPageError {
     /// The URI is not of the exact canonical form
     /// `rust-docs://snapshots/{snapshot}/commands[?cursor=<token>]` — a
-    /// missing or extra prefix, a non-`commands` segment, a fragment, a
-    /// second `?`, a duplicate or unknown query key, a missing `=`, an empty
-    /// value, an invalid percent-escape, or a non-UTF-8 decode. Maps to
-    /// `INVALID_PARAMS`.
+    /// character the charset gate rejects (a control or format character, a
+    /// `"`, or a `\`), a missing or extra prefix, a non-`commands` segment, a
+    /// fragment, a second `?`, a duplicate or unknown query key, a missing
+    /// `=`, an empty value, an invalid percent-escape, or a non-UTF-8 decode.
+    /// Maps to `INVALID_PARAMS`.
     MalformedUri { uri: String },
     /// The URI names a snapshot other than the one the manifest serves. Maps
     /// to `INVALID_PARAMS`.
@@ -1501,6 +1540,27 @@ mod tests {
         let schema = output_schema::<CatalogResourceView>();
         value_conforms(&schema, &json)
             .unwrap_or_else(|e| panic!("catalog view does not conform: {e}\n{json}"));
+    }
+
+    #[test]
+    fn command_page_view_conforms_to_its_output_schema() {
+        // #200 F-2: the value the command-page reader builds agrees with the
+        // [048] schema — the focused counterpart of the catalog conformance
+        // test above, so a schema drift in `CommandPageView` fails here too
+        // rather than only over the wire. The served first page is the
+        // representative value: truncated, both continuations present, and
+        // every entry carrying its key, purpose, and source references. (The
+        // terminal page's continuation-free shape is exercised by the walk
+        // test over the wire.)
+        use crate::mcp::schema::{output_schema, value_conforms};
+        let m = snapshot();
+        let served = served_catalog(&m);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        let view = read_command_page(&served, &m, &base).expect("the first page reads");
+        let json = serde_json::to_value(&view).expect("the view serialises");
+        let schema = output_schema::<CommandPageView>();
+        value_conforms(&schema, &json)
+            .unwrap_or_else(|e| panic!("command page view does not conform: {e}\n{json}"));
     }
 
     // [174] The catalog's source rows carry the same snapshot-derived scope/
@@ -2331,6 +2391,56 @@ mod tests {
         let foreign = parse_command_page_uri("rust-docs://snapshots/other-snapshot/commands")
             .expect("a foreign snapshot is grammatically valid");
         assert_eq!(foreign.snapshot_id.as_str(), "other-snapshot");
+    }
+
+    #[test]
+    fn the_command_page_parser_rejects_characters_that_would_expand_under_escaping() {
+        // #200 F-1: the charset gate. Every character the gate rejects — the
+        // control/format set and the two characters JSON escaping expands —
+        // is a typed `MalformedUri`, whether it rides in the cursor value
+        // (the review's attack shape), the snapshot id, or the base segment.
+        // A crafted URI carrying them used to parse and be echoed, and each
+        // expands to up to six bytes under JSON escaping, which made the
+        // envelope arithmetic's "echoed-URI escaping is a no-op" claim
+        // unsound in principle.
+        let m = snapshot();
+        let sid = m.body.snapshot_id.as_str();
+        let base = command_page_uri(sid);
+        let mut malformed: Vec<String> = Vec::new();
+        for c in [
+            '\t', '\n', '\r', '\0', '\u{1}', '\u{7f}', '\u{9f}', '"', '\\',
+        ] {
+            // In the cursor value, in the snapshot id, and in the base
+            // segment — every position the gate covers.
+            malformed.push(format!("{base}?cursor=abc{c}def"));
+            malformed.push(format!("rust-docs://snapshots/{sid}{c}/commands"));
+            malformed.push(format!("rust-docs://snapshots/{sid}/command{c}s"));
+        }
+        for uri in &malformed {
+            let err = match parse_command_page_uri(uri) {
+                Ok(_) => panic!("'{uri:?}' must be rejected by the charset gate"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, CommandPageError::MalformedUri { .. }),
+                "'{uri:?}' is MalformedUri, got {err:?}"
+            );
+        }
+        // The gate rejects only those characters: a canonical URI — and one
+        // carrying raw unreserved characters or a raw trailing space, both
+        // escaping-neutral and therefore cap-safe — still parses.
+        let still_parses = [
+            base.clone(),
+            format!("{base}?cursor=abc"),
+            format!("{base}?cursor=abc def"),
+            format!("{base}?cursor=a-b_c.d~e"),
+        ];
+        for uri in &still_parses {
+            assert!(
+                parse_command_page_uri(uri).is_ok(),
+                "'{uri}' must still parse"
+            );
+        }
     }
 
     #[test]

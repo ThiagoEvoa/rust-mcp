@@ -3153,3 +3153,102 @@ async fn command_catalog_page_rejections_are_bounded_errors_over_stdio() {
 
     client.close_and_wait_clean().await;
 }
+
+/// #200 F-1: a crafted command-catalog URI carrying raw control characters
+/// inside the `?cursor=` value — the review's attack shape, a well-formed
+/// cursor plus trailing raw TAB/LF/CR — used to parse and be echoed, and each
+/// such character expands to up to six bytes under JSON escaping, so the
+/// envelope arithmetic's "echoed-URI escaping is a no-op" claim was unsound
+/// in principle. The parser's charset gate now rejects every such URI as a
+/// typed malformed-URI error: the complete frame stays under the cap at the
+/// identifier-cap boundary and mid-cursor, and the session stays healthy. A
+/// trailing raw space is escaping-neutral (JSON escaping is a no-op for it),
+/// so it cannot grow the echoed URI past the cap: that URI still reads, also
+/// within the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_page_control_character_uris_are_bounded_rejections_over_stdio() {
+    let mut client = Client::new().await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+    let token = hand_built_catalog_token("catalog", SNAPSHOT_ID, 0);
+
+    // 1–3. The attack shape: a well-formed cursor plus 512 trailing raw
+    //      control characters, for each of the three JSON whitespace controls.
+    //      Each must be a bounded INVALID_PARAMS naming the typed path.
+    for (filler, name) in [("\t", "TAB"), ("\n", "LF"), ("\r", "CR")] {
+        let uri = format!(
+            "{catalog_uri}?cursor={}{}",
+            percent_encode_cursor_token(&token),
+            filler.repeat(512)
+        );
+        let response = client.read_resource(&uri).await;
+        assert_bounded_error(
+            &response,
+            -32602,
+            &format!("a cursor with 512 trailing raw {name}s is a bounded INVALID_PARAMS"),
+        );
+        assert_eq!(
+            response["error"]["data"]["uri"],
+            json!(uri),
+            "the control-character rejection echoes the offending URI: {response}"
+        );
+    }
+
+    // 4. Max effort: pad raw TABs so the complete URI lands exactly on the
+    //    4096-byte identifier cap — the largest echo the boundary permits.
+    let prefix = format!(
+        "{catalog_uri}?cursor={}",
+        percent_encode_cursor_token(&token)
+    );
+    let pad = MAX_IDENTIFIER_BYTES
+        .checked_sub(prefix.len())
+        .expect("the well-formed prefix is under the identifier cap");
+    let uri = format!("{prefix}{}", "\t".repeat(pad));
+    assert_eq!(
+        uri.len(),
+        MAX_IDENTIFIER_BYTES,
+        "the crafted URI sits exactly at the cap boundary"
+    );
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a max-effort control-character URI is a bounded INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(uri),
+        "the max-effort rejection echoes the offending URI: {response}"
+    );
+
+    // 5. A trailing raw space is escaping-neutral, so the read still succeeds
+    //    and the frame stays under the cap.
+    let uri = format!("{prefix} ");
+    let response = client.read_resource(&uri).await;
+    assert_eq!(
+        response.get("error"),
+        None,
+        "a cursor with a trailing raw space still reads: {response}"
+    );
+    let bytes = serialized_frame_bytes(&response);
+    assert!(
+        bytes <= MAX_RESPONSE_BYTES,
+        "the trailing-space page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {bytes} bytes"
+    );
+
+    // The session is still healthy: a valid page reads after every rejection.
+    let response = client.read_resource(&catalog_uri).await;
+    assert_eq!(
+        response.get("error"),
+        None,
+        "a valid command-catalog page still reads after the rejections: {response}"
+    );
+    let bytes = serialized_frame_bytes(&response);
+    assert!(
+        bytes <= MAX_RESPONSE_BYTES,
+        "the valid page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {bytes} bytes"
+    );
+
+    client.close_and_wait_clean().await;
+}
