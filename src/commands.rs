@@ -2702,6 +2702,11 @@ pub fn command_guidance(
 pub struct CommandInventory {
     /// The snapshot the inventory was served under (the cursor's binding).
     pub snapshot_id: SnapshotId,
+    /// The resume offset this page started at in the catalog key stream: the
+    /// offset of `keys[0]`. The root catalog resource recomputes its own
+    /// continuation from it when it emits a frame-bounded prefix of the keys
+    /// (issue #201), so the two surfaces can never drift apart.
+    pub start: usize,
     /// The keys returned on this page, in catalog order.
     pub keys: Vec<String>,
     /// The number of keys returned (`== keys.len()`).
@@ -2843,6 +2848,7 @@ pub fn command_inventory(
 
     Ok(CommandInventory {
         snapshot_id,
+        start,
         returned: chosen.len(),
         keys: chosen,
         truncated,

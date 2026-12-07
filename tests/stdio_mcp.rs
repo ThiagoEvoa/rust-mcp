@@ -146,11 +146,20 @@ impl Client {
     /// handshake (request + `notifications/initialized`), the way a conforming
     /// MCP client does.
     async fn new() -> Self {
-        let data_dir = fresh_data_dir();
+        Self::with_data_dir(&fresh_data_dir()).await
+    }
+
+    /// Spawn the `serve` binary over piped stdio against the given data
+    /// directory, then complete the `initialize` handshake. Identical to
+    /// [`Client::new`] except for the `--data-dir` target: a test can pre-place
+    /// a corpus fixture under `<data_dir>/corpus/` before spawning, and the
+    /// child's local-snapshot loader prefers that valid published snapshot over
+    /// the embedded bundle (issue #201's wide-corpus fixtures).
+    async fn with_data_dir(data_dir: &std::path::Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
             .arg("serve")
             .arg("--data-dir")
-            .arg(&data_dir)
+            .arg(data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Diagnostics are redirected to stderr and then discarded, so a log
@@ -3248,6 +3257,423 @@ async fn command_page_control_character_uris_are_bounded_rejections_over_stdio()
         bytes <= MAX_RESPONSE_BYTES,
         "the valid page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
          but was {bytes} bytes"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #201: the root catalog resource is bounded on the wire.
+//
+// The root catalog page assembles full command entries, and the wire frame
+// carries the view's *escaped* JSON as `contents[].text` — so the frame's
+// size is driven by the escaped payload, not the raw one. These tests spawn
+// the real server against a local snapshot fixture whose command purposes are
+// wide enough to exercise the failure modes the issue reports: an oversized
+// frame when the escaped payload slips past an unescaped-byte backstop, and
+// a terminal rejection when a shorter page would still allow discovery.
+//
+// The fixtures derive from the committed bundled snapshot with *only* each
+// command's `purpose` rewritten, so every section, cross-reference, and the
+// snapshot identity the loader's gates check stay intact: the child's
+// local-snapshot loader re-parses and re-validates the file and prefers it
+// over the embedded bundle.
+// ---------------------------------------------------------------------------
+
+/// The committed bundled snapshot the wide-purpose fixtures derive from.
+fn bundled_snapshot_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/bundled/snapshot.json")
+}
+
+/// Derive the bundled snapshot by rewriting *every* command's `purpose` to
+/// `purpose`, and write it as the local published snapshot
+/// (`<data_dir>/corpus/manifest.json`) that `serve --data-dir <data_dir>`
+/// loads in preference to the embedded bundle.
+///
+/// Rewriting `purpose` cannot break the loader's gates: the completeness
+/// validation only checks that every command's `upstream_sections` resolve to
+/// a section the snapshot carries (untouched here), and the on-disk size
+/// bound has ample headroom. The returned keys are the catalog order the
+/// served inventory follows.
+fn write_wide_purpose_snapshot(data_dir: &std::path::Path, purpose: &str) -> Vec<String> {
+    let raw = std::fs::read(bundled_snapshot_path()).expect("read the bundled snapshot fixture");
+    let mut manifest: Value =
+        serde_json::from_slice(&raw).expect("parse the bundled snapshot fixture");
+    let commands = manifest["commands"]
+        .as_array_mut()
+        .expect("the bundled snapshot carries a commands array");
+    let mut keys = Vec::with_capacity(commands.len());
+    for command in commands.iter_mut() {
+        keys.push(
+            command["key"]
+                .as_str()
+                .expect("every bundled command carries its key")
+                .to_string(),
+        );
+        command["purpose"] = json!(purpose);
+    }
+    let corpus_dir = data_dir.join("corpus");
+    std::fs::create_dir_all(&corpus_dir).expect("create the fixture corpus directory");
+    let bytes = serde_json::to_vec(&manifest).expect("serialise the wide-purpose fixture");
+    std::fs::write(corpus_dir.join("manifest.json"), bytes)
+        .expect("write the wide-purpose snapshot fixture");
+    keys
+}
+
+/// A 3,700-character purpose with a quote/backslash-dense mix: 30% double
+/// quotes, 10% backslashes, 60% plain `x`. Every quote and backslash costs
+/// four bytes on the wire (a JSON escape, then the string re-escape
+/// `contents[].text` carries), so the escaped payload runs well over twice
+/// the raw one — exactly the shape that slipped past an unescaped-byte
+/// backstop and produced an oversized frame.
+fn quote_dense_purpose() -> String {
+    let mut purpose = String::with_capacity(3_700);
+    for i in 0..3_700 {
+        purpose.push(match i % 10 {
+            0..=2 => '"',
+            3 => '\\',
+            _ => 'x',
+        });
+    }
+    purpose
+}
+
+/// Follow the catalog's continuation stream from `start_uri`, reading only
+/// the URIs each page returns, and collect every page's command keys in page
+/// order. Every frame is asserted to stay under the response cap, no page
+/// URI may repeat (a continuation must always advance), and the walk must
+/// terminate within a bounded page count. Returns the walked keys and the
+/// number of pages visited.
+async fn walk_catalog_continuations(client: &mut Client, start_uri: &str) -> (Vec<String>, usize) {
+    let mut walked: Vec<String> = Vec::new();
+    let mut visited_uris: Vec<String> = Vec::new();
+    let mut pages = 0usize;
+    let mut next_uri = Some(start_uri.to_string());
+    while let Some(uri) = next_uri {
+        assert!(
+            !visited_uris.contains(&uri),
+            "the walk repeats a page URI ({uri}); a continuation must always advance"
+        );
+        visited_uris.push(uri.clone());
+        let response = client.read_resource(&uri).await;
+        assert_eq!(
+            response.get("error"),
+            None,
+            "the page at {uri} must read: {response}"
+        );
+        let bytes = serialized_frame_bytes(&response);
+        assert!(
+            bytes <= MAX_RESPONSE_BYTES,
+            "the page frame at {uri} must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+             but was {bytes} bytes"
+        );
+        let payload = resource_text_payload(&response, &format!("the page at {uri}"));
+        let entries = payload["commands"]
+            .as_array()
+            .expect("every page carries its command entries");
+        for entry in entries {
+            walked.push(
+                entry["key"]
+                    .as_str()
+                    .expect("every entry carries its key")
+                    .to_string(),
+            );
+        }
+        pages += 1;
+        next_uri = if payload["truncated"]
+            .as_bool()
+            .expect("every page carries its truncation flag")
+        {
+            match payload["next_page_uri"].as_str() {
+                Some(uri) => Some(uri.to_string()),
+                None => {
+                    panic!("a truncated page carries the concrete continuation URI: {payload}")
+                }
+            }
+        } else {
+            None
+        };
+        assert!(
+            pages <= 64,
+            "the walk must terminate within a bounded page count"
+        );
+    }
+    (walked, pages)
+}
+
+/// #201: a plain-wide fixture (every purpose 6,500 characters) trims the root
+/// catalog page to the largest prefix that fits the frame budget: the frame
+/// stays under the 32 KiB cap, the shortened page keeps the snapshot/source
+/// metadata and working resource links, and following only the returned
+/// continuation URIs reproduces the full ordered inventory — no skips, no
+/// duplicates, no repeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_plain_purposes_trim_the_root_page_and_the_walk_is_lossless() {
+    let data_dir = fresh_data_dir();
+    let fixture_keys = write_wide_purpose_snapshot(&data_dir, &"x".repeat(6_500));
+    let mut client = Client::with_data_dir(&data_dir).await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    // ---- The root catalog: bounded, successful, and trimmed. ----------------
+    let root = client.read_resource(CATALOG_URI).await;
+    assert_eq!(
+        root.get("error"),
+        None,
+        "the root catalog must read: {root}"
+    );
+    let root_bytes = serialized_frame_bytes(&root);
+    assert!(
+        root_bytes <= MAX_RESPONSE_BYTES,
+        "the root catalog frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
+         but was {root_bytes} bytes"
+    );
+    let payload = resource_text_payload(&root, "the root catalog");
+    assert_eq!(
+        payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the trimmed root page keeps the snapshot identity"
+    );
+    assert!(
+        payload["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "the trimmed root page keeps the per-source status rows: {payload}"
+    );
+    let resource_uris = payload["resource_uris"]
+        .as_array()
+        .expect("the trimmed root page advertises concrete resource URIs");
+    assert_eq!(
+        resource_uris[0],
+        json!(catalog_uri),
+        "the root page's first concrete resource URI is the command-catalog page URI"
+    );
+    let root_keys: Vec<String> = payload["commands"]
+        .as_array()
+        .expect("the root page carries its command entries")
+        .iter()
+        .filter_map(|entry| entry["key"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !root_keys.is_empty(),
+        "the trimmed root page still carries its first page of entries"
+    );
+    assert!(
+        root_keys.len() < fixture_keys.len(),
+        "the wide entries must force a trim: the root page emitted {} of {} keys",
+        root_keys.len(),
+        fixture_keys.len()
+    );
+    // Keys follow the trimmed page, so it carries both continuation forms.
+    assert_eq!(
+        payload["truncated"],
+        json!(true),
+        "keys follow the trimmed root page, so it is truncated"
+    );
+    let root_next_uri = payload["next_page_uri"]
+        .as_str()
+        .expect("a truncated root page advertises the concrete next-page URI");
+    assert!(
+        root_next_uri.starts_with(&format!("{catalog_uri}?cursor=")),
+        "the root continuation is the command-catalog URI carrying the \
+         percent-encoded token, got {root_next_uri}"
+    );
+    assert!(
+        payload["next_cursor"].is_string(),
+        "the truncated root page also carries the raw cursor token"
+    );
+
+    // ---- The walk reproduces the full ordered inventory. --------------------
+    let (walked, pages) = walk_catalog_continuations(&mut client, CATALOG_URI).await;
+    assert!(
+        pages >= 2,
+        "the wide fixture must split into at least two pages, got {pages}"
+    );
+    assert_eq!(
+        walked, fixture_keys,
+        "following only the returned continuation URIs concatenates to the \
+         fixture's full inventory in catalog order — no gaps, no duplicates, \
+         no repeats"
+    );
+    assert_eq!(
+        &walked[..root_keys.len()],
+        root_keys.as_slice(),
+        "the root page is the walk's prefix"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// #201: a quote/backslash-dense fixture is measured on its *escaped*
+/// payload — the exact bytes `contents[].text` carries — so the root frame
+/// stays under the 32 KiB cap even though the raw payload would fit: the
+/// escaped text is what the wire carries, and the frame bound is the wire
+/// bound. The shortened page keeps its metadata and links, and the
+/// continuation walk is lossless exactly as for the plain-wide fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_dense_purposes_keep_the_root_frame_under_the_cap() {
+    let data_dir = fresh_data_dir();
+    let fixture_keys = write_wide_purpose_snapshot(&data_dir, &quote_dense_purpose());
+    let mut client = Client::with_data_dir(&data_dir).await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    let root = client.read_resource(CATALOG_URI).await;
+    assert_eq!(
+        root.get("error"),
+        None,
+        "the root catalog must read: {root}"
+    );
+    let root_bytes = serialized_frame_bytes(&root);
+    assert!(
+        root_bytes <= MAX_RESPONSE_BYTES,
+        "the quote-dense root frame must stay under the {MAX_RESPONSE_BYTES}-byte \
+         cap — the escaped payload, not the raw one, is what the wire carries — \
+         but was {root_bytes} bytes"
+    );
+    let payload = resource_text_payload(&root, "the root catalog");
+    assert_eq!(
+        payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the shortened page keeps the snapshot identity"
+    );
+    assert!(
+        payload["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "the shortened page keeps the per-source status rows: {payload}"
+    );
+    let resource_uris = payload["resource_uris"]
+        .as_array()
+        .expect("the shortened root page advertises concrete resource URIs");
+    assert_eq!(
+        resource_uris[0],
+        json!(catalog_uri),
+        "the root page's first concrete resource URI is the command-catalog page URI"
+    );
+    let entries = payload["commands"]
+        .as_array()
+        .expect("the root page carries its command entries");
+    assert!(
+        !entries.is_empty(),
+        "the shortened root page still carries its first page of entries"
+    );
+    // The fixture is active: the served purposes are the quote-dense ones, so
+    // the escaped expansion — the bug's actual mechanism — is on the wire.
+    assert!(
+        entries.iter().any(|entry| entry["purpose"]
+            .as_str()
+            .is_some_and(|served| served.contains('"') && served.contains('\\'))),
+        "the served purposes are the quote-dense fixture's: {entries:?}"
+    );
+    assert_eq!(
+        payload["truncated"],
+        json!(true),
+        "the wide entries force a trim, so the page is truncated"
+    );
+    assert!(
+        payload["next_page_uri"].is_string(),
+        "the trimmed page advertises its continuation URI"
+    );
+
+    // The continuation walk is lossless, exactly as for the plain-wide
+    // fixture: only the returned continuation URIs are followed.
+    let (walked, _pages) = walk_catalog_continuations(&mut client, CATALOG_URI).await;
+    assert_eq!(
+        walked, fixture_keys,
+        "following only the returned continuation URIs reproduces the fixture's \
+         full ordered inventory — no gaps, no duplicates, no repeats"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// #201: an entry too large for any page yields a metadata-only root page —
+/// a bounded SUCCESS that keeps discovery usable (snapshot identity, sources,
+/// the concrete command-catalog URI, and a continuation) — and the dedicated
+/// surface's bounded `EntryTooLarge` rejection names the unpageable entry.
+/// The session stays healthy afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpageable_entry_yields_a_metadata_only_root_and_a_bounded_read() {
+    let data_dir = fresh_data_dir();
+    let fixture_keys = write_wide_purpose_snapshot(&data_dir, &"x".repeat(40_000));
+    let mut client = Client::with_data_dir(&data_dir).await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    // ---- The root page: metadata-only, bounded, successful. -----------------
+    let root = client.read_resource(CATALOG_URI).await;
+    assert_eq!(
+        root.get("error"),
+        None,
+        "the metadata-only root page must succeed, not reject: {root}"
+    );
+    let root_bytes = serialized_frame_bytes(&root);
+    assert!(
+        root_bytes <= MAX_RESPONSE_BYTES,
+        "the metadata-only root frame must stay under the {MAX_RESPONSE_BYTES}-byte \
+         cap, but was {root_bytes} bytes"
+    );
+    let payload = resource_text_payload(&root, "the root catalog");
+    assert_eq!(
+        payload["snapshot_id"],
+        json!(SNAPSHOT_ID),
+        "the metadata-only page keeps the snapshot identity"
+    );
+    assert!(
+        payload["commands"].as_array().is_some_and(|c| c.is_empty()),
+        "no entry can fit a page, so the root page carries no entries: {payload}"
+    );
+    assert_eq!(
+        payload["resource_uris"],
+        json!([catalog_uri]),
+        "with no entries emitted, the only concrete resource identity is the \
+         command-catalog page URI"
+    );
+    assert!(
+        payload["sources"].as_array().is_some_and(|s| !s.is_empty()),
+        "the metadata-only page keeps the per-source status rows: {payload}"
+    );
+    assert_eq!(
+        payload["truncated"],
+        json!(true),
+        "keys follow the empty page, so it is truncated"
+    );
+    let next_page_uri = payload["next_page_uri"]
+        .as_str()
+        .expect("the truncated metadata-only page advertises its continuation URI");
+    assert!(
+        next_page_uri.starts_with(&format!("{catalog_uri}?cursor=")),
+        "the continuation is the command-catalog URI carrying the percent-encoded \
+         token, got {next_page_uri}"
+    );
+    assert!(
+        payload["next_cursor"].is_string(),
+        "the truncated page also carries the raw cursor token"
+    );
+
+    // ---- The dedicated surface: a bounded, typed rejection. -----------------
+    let page = client.read_resource(next_page_uri).await;
+    assert_bounded_error(
+        &page,
+        -32603,
+        "the unpageable entry is a bounded INTERNAL_ERROR",
+    );
+    assert_eq!(
+        page["error"]["data"]["key"],
+        json!(fixture_keys[0]),
+        "the rejection names the unpageable entry's key: {page}"
+    );
+    assert!(
+        page["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exceeds the single-page payload budget")),
+        "the rejection message names the bounded condition: {page}"
+    );
+
+    // ---- The session is still healthy. --------------------------------------
+    let again = client.read_resource(CATALOG_URI).await;
+    assert_eq!(
+        again.get("error"),
+        None,
+        "the metadata-only root page still reads after the rejection: {again}"
+    );
+    assert!(
+        serialized_frame_bytes(&again) <= MAX_RESPONSE_BYTES,
+        "the re-read root frame stays under the {MAX_RESPONSE_BYTES}-byte cap"
     );
 
     client.close_and_wait_clean().await;
