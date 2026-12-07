@@ -37,6 +37,17 @@
 //!   section ids it cites as "source references"). Walking every page reproduces
 //!   the catalog's full key list in catalog order; a zero-limit request yields an
 //!   empty page that still carries its continuation.
+//! * **The root frame is bounded on the escaped payload (issue #201).** The
+//!   `rust-docs://catalog` wire frame carries the view's *escaped* JSON as
+//!   `contents[].text`, so [`catalog_resource_view`] measures that escaped
+//!   payload against [`catalog_payload_budget`] and emits the largest prefix of
+//!   the inventory page that fits — the continuation and the concrete resource
+//!   identities are computed from the entries actually emitted, so the root page
+//!   and the dedicated command-page pages stay one lossless stream. Wide entries
+//!   are trimmed with a working continuation (discovery stays usable), an
+//!   unpageable entry yields a metadata-only success plus the dedicated surface's
+//!   bounded [`CommandPageError::EntryTooLarge`], and a metadata-only page that
+//!   still cannot fit is a bounded typed error — never an oversized frame.
 //!
 //! # Design decisions
 //!
@@ -687,15 +698,43 @@ fn catalog_entry_view_from(entry: &crate::model::CommandEntry) -> CommandEntryVi
 ///    to `INVALID_PARAMS` by the [048] `ProtocolError` contract).
 /// 3. **The compact entries** — each key on the page is projected, via
 ///    [`CommandCatalog::get`], to a compact [`CommandEntryView`].
-/// 4. **The concrete resource identities (AC1)** — `resource_uris` advertises the
-///    command-catalog page URI plus the section URIs this page's commands cite,
-///    deduplicated and in order.
+/// 4. **The frame-bounded root page (issue #201)** — the wire frame carries the
+///    view's *escaped* JSON as `contents[].text`, so this layer measures that
+///    escaped payload against [`catalog_payload_budget`] and emits the largest
+///    prefix of the inventory page that fits. The concrete resource identities
+///    and the continuation are computed from the entries *actually emitted*:
+///    `resource_uris` advertises the command-catalog page URI plus the section
+///    URIs the emitted entries cite (deduplicated, in order), and the
+///    continuation is minted at the offset where the emitted prefix ended, so
+///    the dedicated command-page reader resumes exactly where the root stops.
+///
+/// # Boundary behavior (issue #201)
+///
+/// The root page is bounded on the *escaped* payload the frame actually
+/// carries, so the complete serialized frame always stays under
+/// [`MAX_RESPONSE_BYTES`]:
+///
+/// * **Entries are trimmed, never silently dropped.** Wide entries shrink the
+///   page to the largest prefix that fits; the continuation points at the next
+///   unemitted entry, and the shortened page still carries the full source
+///   metadata and working resource links, so discovery stays usable.
+/// * **No entry fits, but the metadata does** (e.g. a single command whose
+///   purpose alone overflows the budget): the root page is a bounded *success*
+///   carrying the snapshot metadata and the first dedicated command-page URI —
+///   a client can still discover the catalog. The dedicated surface then gives
+///   the explicit bounded rejection for the unpageable entry
+///   ([`CommandPageError::EntryTooLarge`]); whenever the root page is
+///   truncated, a followable continuation exists, so the command stream can
+///   never stall without an explicit terminal signal.
+/// * **Even the metadata cannot fit:** a bounded, typed [`AppError`] — never an
+///   oversized frame.
 ///
 /// # Errors
 ///
 /// Returns an [`AppError`] when the active snapshot cannot be serialised for its
-/// content hash, or when the continuation cursor is malformed or mismatched (a
-/// typed [`CursorError`] mapped here).
+/// content hash, when the continuation cursor is malformed or mismatched (a
+/// typed [`CursorError`] mapped here), or when even the metadata-only root page
+/// exceeds the response budget.
 pub fn catalog_resource_view(
     manifest: &SnapshotManifest,
     catalog: &CommandCatalog,
@@ -706,7 +745,6 @@ pub fn catalog_resource_view(
 ) -> Result<CatalogResourceView, AppError> {
     // 1. The snapshot identity, the corpus hash, and the per-source status rows.
     let report = build_report(manifest, as_of, threshold);
-    let snapshot_id = report.snapshot_id.as_str();
     let corpus_hash = corpus_hash(manifest)?;
     let sources: Vec<SourceStatusView> = report.sources.iter().map(source_view_from).collect();
 
@@ -727,43 +765,122 @@ pub fn catalog_resource_view(
         .map(catalog_entry_view_from)
         .collect();
 
-    // 4. The concrete resource identities (AC1): the command-catalog page URI,
-    //    then the section URIs this page's commands cite, deduplicated in order.
-    let section_uris: Vec<String> = commands
-        .iter()
-        .flat_map(|entry| entry.upstream_sections.iter().cloned())
-        .map(|section| section_uri(snapshot_id, &section))
-        .collect();
-    let mut resource_uris: Vec<String> = Vec::with_capacity(1 + section_uris.len());
-    resource_uris.push(command_page_uri(snapshot_id));
-    for uri in section_uris {
-        if !resource_uris.contains(&uri) {
-            resource_uris.push(uri);
+    // 4. The frame-budget-aware root page (issue #201): the wire frame carries
+    //    the view's *escaped* JSON as `contents[].text`, so measure that
+    //    escaped payload and emit the largest prefix of the inventory page
+    //    that fits the catalog payload budget. The concrete resource
+    //    identities and the continuation are computed from the entries
+    //    *actually emitted* — never from the wider inventory page — so the
+    //    dedicated command-page reader resumes exactly where the root stops.
+    let total_keys = catalog.keys().len();
+    let budget = catalog_payload_budget();
+    let mut emitted = commands.len();
+    let mut view = root_catalog_view(
+        &report.snapshot_id,
+        &corpus_hash,
+        &sources,
+        &commands[..emitted],
+        inventory.start,
+        total_keys,
+    );
+    while emitted > 0 && catalog_payload_bytes(&view) > budget {
+        emitted -= 1;
+        view = root_catalog_view(
+            &report.snapshot_id,
+            &corpus_hash,
+            &sources,
+            &commands[..emitted],
+            inventory.start,
+            total_keys,
+        );
+    }
+    if catalog_payload_bytes(&view) > budget {
+        // Even the metadata-only root page exceeds the budget: the mandatory
+        // content cannot fit any frame, so surface a bounded, typed rejection
+        // instead of an oversized frame (issue #201's boundary behavior).
+        let byte_len = catalog_payload_bytes(&view);
+        return Err(AppError::runtime_start(
+            format!(
+                "catalog resource ({byte_len} bytes) exceeds the \
+                 {MAX_RESPONSE_BYTES}-byte response cap once the \
+                 {ROOT_CATALOG_ENVELOPE_BYTES}-byte frame envelope is accounted \
+                 for"
+            ),
+            None,
+        ));
+    }
+
+    Ok(view)
+}
+
+/// Build the root [`CatalogResourceView`] for the `commands` emitted from the
+/// catalog key stream's `start` offset — the frame-budget-aware root page of
+/// issue #201.
+///
+/// The concrete resource identities and the continuation are computed from the
+/// entries *actually emitted*, never from the wider inventory page:
+/// `resource_uris` advertises the command-catalog page URI plus the section
+/// URIs the emitted entries cite (deduplicated, in order), and when keys
+/// follow the emitted prefix the continuation is minted at
+/// `start + commands.len()` — the exact offset the dedicated command-page
+/// reader ([`read_command_page`]) resumes from — so following the advertised
+/// `next_page_uri` reproduces the full ordered inventory with no skips,
+/// duplicates, or repeats. Total and pure: no filesystem, no process, no
+/// network.
+fn root_catalog_view(
+    snapshot_id: &SnapshotId,
+    corpus_hash: &str,
+    sources: &[SourceStatusView],
+    commands: &[CommandEntryView],
+    start: usize,
+    total_keys: usize,
+) -> CatalogResourceView {
+    // 1. The concrete resource identities (AC1): the command-catalog page URI,
+    //    then the section URIs the emitted commands cite, deduplicated in
+    //    order.
+    let mut resource_uris: Vec<String> = vec![command_page_uri(snapshot_id.as_str())];
+    for entry in commands {
+        for section in &entry.upstream_sections {
+            let uri = section_uri(snapshot_id.as_str(), section);
+            if !resource_uris.contains(&uri) {
+                resource_uris.push(uri);
+            }
         }
     }
 
-    // 5. The concrete next-page URI (additive): when the command-catalog page is
-    //    truncated, advertise the exact command-catalog URI a client follows to
-    //    read the next page. It reuses this page's own continuation token — the
-    //    same `Operation::Catalog` / `FilterKey::all()` / no-query / snapshot
-    //    binding the command-page reader verifies — percent-encoded into the
-    //    `?cursor=` component, so the two discovery surfaces and the reader can
-    //    never drift apart.
-    let next_page_uri = match (inventory.truncated, inventory.next_cursor.as_deref()) {
-        (true, Some(token)) => Some(command_page_uri_continuation(snapshot_id, token)),
-        _ => None,
+    // 2. The continuation: minted whenever keys follow the emitted prefix, at
+    //    the offset where the prefix ended. It reuses the same
+    //    [`Operation::Catalog`] / [`FilterKey::all`] / no-query / snapshot
+    //    binding the command-page reader verifies, so the two discovery
+    //    surfaces and the reader can never drift apart.
+    let more_follow = start.saturating_add(commands.len()) < total_keys;
+    let (next_cursor, next_page_uri) = if more_follow {
+        let token = Cursor::mint(
+            Operation::Catalog,
+            &FilterKey::all(),
+            None,
+            snapshot_id,
+            start + commands.len(),
+        )
+        .to_token();
+        (
+            Some(token.clone()),
+            Some(command_page_uri_continuation(snapshot_id.as_str(), &token)),
+        )
+    } else {
+        (None, None)
     };
 
-    Ok(CatalogResourceView {
-        snapshot_id: snapshot_id.to_string(),
-        corpus_hash,
-        sources,
-        commands,
+    CatalogResourceView {
+        snapshot_id: snapshot_id.as_str().to_string(),
+        corpus_hash: corpus_hash.to_string(),
+        sources: sources.to_vec(),
+        commands: commands.to_vec(),
         resource_uris,
-        next_cursor: inventory.next_cursor,
+        next_cursor,
         next_page_uri,
-        truncated: inventory.truncated,
-    })
+        truncated: more_follow,
+    }
 }
 
 /// Map a [`CursorError`] to an [`AppError`] at the catalog-resource layer.
@@ -835,18 +952,24 @@ pub fn render_catalog(view: &CatalogResourceView) -> String {
 }
 
 /// Assemble the structured, cap-bounded catalog resource payload: the full
-/// [`CatalogResourceView`] serialised to JSON (for structured-capable clients)
-/// measured, together with its [`render_catalog`] text, against the
-/// [`MAX_RESPONSE_BYTES`] cap. An over-cap page is a typed [`AppError`] — a
-/// defensive safety net, since the [043] inventory already bounds every page.
+/// [`CatalogResourceView`] serialised to JSON (for structured-capable clients),
+/// with its [`render_catalog`] text as the compact companion. The binding
+/// measurement is the *escaped* payload the wire frame carries — the structured
+/// JSON serialised, then its JSON-string escape (the exact bytes
+/// `contents[].text` carries), measured against [`catalog_payload_budget`] —
+/// so the assembled frame always stays under [`MAX_RESPONSE_BYTES`] (issue
+/// #201); the rendered text is guarded against the raw cap as a secondary
+/// check. An over-budget page is a typed [`AppError`] — a defensive safety net,
+/// since [`catalog_resource_view`] already bounds every page it emits.
 ///
 /// Returns the structured JSON `Value`; the text rendering is the compact
 /// companion a human or older client reads.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::RuntimeStart`] when the payload exceeds the response cap or
-/// serialisation fails.
+/// Returns [`AppError::RuntimeStart`] when the escaped payload exceeds the
+/// catalog payload budget, when the rendered text exceeds the response cap, or
+/// when serialisation fails.
 pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json::Value, AppError> {
     let structured = serde_json::to_value(view).map_err(|e| {
         AppError::runtime_start(
@@ -854,25 +977,34 @@ pub fn catalog_resource_result(view: &CatalogResourceView) -> Result<serde_json:
             Some(Box::new(e)),
         )
     })?;
-    let structured_bytes = serde_json::to_vec(&structured)
-        .map_err(|e| {
-            AppError::runtime_start(
-                "measure catalog resource structured output",
-                Some(Box::new(e)),
-            )
-        })?
-        .len();
+    // The binding measurement (issue #201): the escaped payload — the same
+    // measurement [`catalog_payload_bytes`] applies to the view. A
+    // serialisation failure is the over-budget pattern: the frame cannot be
+    // measured, so it must be rejected.
+    let escaped = match serde_json::to_string(&structured) {
+        Ok(level1) => serde_json::to_string(&level1)
+            .map(|text| text.len())
+            .unwrap_or(MAX_RESPONSE_BYTES + 1),
+        Err(_) => MAX_RESPONSE_BYTES + 1,
+    };
     let text = render_catalog(view);
-    // The cap is enforced on *both* rendered forms (see the function docs): the
-    // structured body carries every field plus JSON overhead, so its measurement
-    // is the binding one, while the text measurement guards the "both within the
-    // cap" contract.
-    let byte_len = structured_bytes.max(text.len());
-    if byte_len > MAX_RESPONSE_BYTES {
+    if escaped > catalog_payload_budget() {
         return Err(AppError::runtime_start(
             format!(
-                "catalog resource ({byte_len} bytes) exceeds the \
-                 {MAX_RESPONSE_BYTES}-byte response cap"
+                "catalog resource ({escaped} bytes) exceeds the \
+                 {MAX_RESPONSE_BYTES}-byte response cap once the \
+                 {ROOT_CATALOG_ENVELOPE_BYTES}-byte frame envelope is accounted \
+                 for"
+            ),
+            None,
+        ));
+    }
+    if text.len() > MAX_RESPONSE_BYTES {
+        return Err(AppError::runtime_start(
+            format!(
+                "catalog resource ({} bytes) exceeds the \
+                 {MAX_RESPONSE_BYTES}-byte response cap",
+                text.len()
             ),
             None,
         ));
@@ -905,6 +1037,42 @@ const COMMAND_PAGE_ENVELOPE_BYTES: usize = 256 + MAX_IDENTIFIER_BYTES;
 /// the envelope (a zero budget then rejects every candidate, never panics).
 fn command_page_payload_budget() -> usize {
     MAX_RESPONSE_BYTES.saturating_sub(COMMAND_PAGE_ENVELOPE_BYTES)
+}
+
+/// The fixed, conservative overhead the root catalog's wire frame carries
+/// beyond the escaped payload (issue #201): the JSON-RPC/`contents` skeleton,
+/// the fixed 19-byte `rust-docs://catalog` URI, the `application/json` MIME
+/// type, the frame newline, and the request `id` as a JSON number. Unlike the
+/// command-page surface there is **no identifier-echo term**: the root route is
+/// matched by the fixed [`CATALOG_URI`] literal (exact-match routing), so the
+/// echoed URI is the constant 19-byte string and never a caller-supplied
+/// identifier. 256 bytes is conservative for the skeleton plus the id digits.
+const ROOT_CATALOG_ENVELOPE_BYTES: usize = 256;
+
+/// The payload budget the root catalog page is measured against: the full
+/// [`MAX_RESPONSE_BYTES`] cap minus the fixed [`ROOT_CATALOG_ENVELOPE_BYTES`]
+/// overhead. Every candidate root page is measured on its *escaped* payload —
+/// the exact bytes `contents[].text` carries on the wire (issue #201) — so a
+/// page that fits this budget keeps the complete serialized frame under the
+/// cap. `saturating_sub` keeps this total if the cap ever shrinks below the
+/// envelope (a zero budget then rejects every candidate, never panics).
+fn catalog_payload_budget() -> usize {
+    MAX_RESPONSE_BYTES.saturating_sub(ROOT_CATALOG_ENVELOPE_BYTES)
+}
+
+/// Measure the payload a [`CatalogResourceView`] contributes to the wire frame:
+/// the view's compact JSON serialisation, then its JSON-string escape (the
+/// exact bytes `contents[].text` carries on the wire) — the same measurement
+/// [`command_page_payload_bytes`] applies to the command-page surface. A
+/// serialisation failure is the over-cap pattern — the frame cannot be
+/// measured, so it must be rejected — mirroring the inventory page measurement.
+fn catalog_payload_bytes(view: &CatalogResourceView) -> usize {
+    match serde_json::to_string(view) {
+        Ok(text) => serde_json::to_string(&text)
+            .map(|escaped| escaped.len())
+            .unwrap_or(MAX_RESPONSE_BYTES + 1),
+        Err(_) => MAX_RESPONSE_BYTES + 1,
+    }
 }
 
 /// Percent-encode a cursor token for a URI query component.
@@ -1823,6 +1991,240 @@ mod tests {
         assert!(
             keys.starts_with(&expected),
             "page1 ++ page2 is a prefix of the catalog"
+        );
+    }
+
+    // ----- issue #201: the frame-bounded root page -----------------------
+
+    /// A synthetic catalog of `n` entries sharing one purpose — the fixture for
+    /// the frame-budget root page (issue #201). Keys are `cmd-0`..`cmd-{n-1}`,
+    /// in catalog order; [`CommandCatalog::from_entries`] is a passthrough, so
+    /// the purposes are served verbatim.
+    fn wide_catalog(n: usize, purpose: &str) -> CommandCatalog {
+        let entries: Vec<CommandEntry> = (0..n)
+            .map(|i| synthetic_entry(&format!("cmd-{i}"), purpose))
+            .collect();
+        CommandCatalog::from_entries(entries)
+    }
+
+    /// The report-derived metadata pieces [`root_catalog_view`] needs, for a
+    /// test that builds a candidate page directly.
+    fn root_metadata(m: &SnapshotManifest) -> (SnapshotId, String, Vec<SourceStatusView>) {
+        let report = build_report(m, as_of(), threshold());
+        let corpus_hash = corpus_hash(m).expect("the corpus hashes");
+        let sources: Vec<SourceStatusView> = report.sources.iter().map(source_view_from).collect();
+        (report.snapshot_id, corpus_hash, sources)
+    }
+
+    #[test]
+    fn wide_entries_shrink_the_root_page_and_the_continuation_walks_losslessly() {
+        // Eight plain-wide entries: the default five-key inventory page
+        // overflows the frame budget once the escaped payload is measured
+        // (issue #201), so the root page trims to the largest prefix that
+        // fits instead of emitting an oversized frame or rejecting outright.
+        let m = snapshot();
+        let catalog = wide_catalog(8, &"x".repeat(6_500));
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+            .expect("a wide catalog still serves a bounded root page");
+
+        // The emitted page fits the budget on its escaped payload, and the
+        // trim is observable: fewer entries than the five-key inventory page.
+        assert!(
+            catalog_payload_bytes(&view) <= catalog_payload_budget(),
+            "the emitted root page fits the frame budget"
+        );
+        assert!(
+            view.commands.len() < 5,
+            "the wide entries trim the root page below the inventory page"
+        );
+        // The shortened page keeps the full source metadata and a working
+        // resource link, so discovery stays usable.
+        assert_eq!(view.sources.len(), 8, "the trimmed page keeps all sources");
+        assert_eq!(
+            view.resource_uris.first().map(String::as_str),
+            Some(command_page_uri(m.body.snapshot_id.as_str()).as_str()),
+            "the trimmed page keeps the command-catalog page URI"
+        );
+        assert!(
+            view.truncated && view.next_cursor.is_some(),
+            "the trimmed page carries a continuation"
+        );
+
+        // Following only the returned continuation URIs reproduces the full
+        // ordered inventory with no skips, duplicates, or repeats.
+        let mut seen: Vec<String> = view.commands.iter().map(|e| e.key.clone()).collect();
+        let mut uri = view.next_page_uri.clone().expect("a continuation URI");
+        let mut pages = 1;
+        loop {
+            let page = read_command_page(&catalog, &m, &uri).expect("the continuation reads");
+            seen.extend(page.commands.iter().map(|e| e.key.clone()));
+            pages += 1;
+            assert!(pages <= 10, "the walk is bounded");
+            match page.next_page_uri {
+                Some(next) => uri = next,
+                None => break,
+            }
+        }
+        assert_eq!(seen, catalog.keys(), "the walk reproduces the full catalog");
+    }
+
+    #[test]
+    fn a_quote_dense_page_is_measured_on_its_escaped_payload_not_the_raw_one() {
+        // The old bug shape (issue #201): a page whose *unescaped*
+        // serialisation fits under the cap, but whose escaped wire payload —
+        // the bytes `contents[].text` actually carries — does not.
+        // Quote/backslash-heavy purposes sit in that window, so the old
+        // unescaped measurement let an oversized frame through.
+        let purpose: String = (0..3_700)
+            .map(|i| match i % 10 {
+                0..=2 => '"', // 30% quotes
+                3 => '\\',    // 10% backslashes
+                _ => 'x',     // 60% plain
+            })
+            .collect();
+        let m = snapshot();
+        let catalog = wide_catalog(5, &purpose);
+
+        // Precondition: the full five-entry page sits in the bug window — its
+        // unescaped body fits the cap, its escaped wire payload does not.
+        let (snapshot_id, corpus_hash, sources) = root_metadata(&m);
+        let all: Vec<CommandEntryView> = catalog
+            .keys()
+            .iter()
+            .map(|k| catalog_entry_view_from(catalog.get(k).expect("a catalog key resolves")))
+            .collect();
+        let full = root_catalog_view(&snapshot_id, &corpus_hash, &sources, &all, 0, all.len());
+        let unescaped = serde_json::to_string(&full).expect("serialise").len();
+        assert!(
+            unescaped <= MAX_RESPONSE_BYTES,
+            "precondition: the unescaped full page fits the cap ({unescaped})"
+        );
+        let escaped = catalog_payload_bytes(&full);
+        assert!(
+            escaped > MAX_RESPONSE_BYTES,
+            "precondition: the escaped full page overflows the cap ({escaped})"
+        );
+
+        // The fix: the emitted root page is measured on the escaped payload
+        // and trimmed to fit — never an oversized frame, never a discovery
+        // dead end while the metadata fits.
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+            .expect("the escaped boundary trims instead of rejecting");
+        assert!(
+            catalog_payload_bytes(&view) <= catalog_payload_budget(),
+            "the emitted page fits the frame budget"
+        );
+        assert!(
+            view.commands.len() < 5,
+            "the quote-dense entries trim the root page"
+        );
+        assert!(view.truncated, "the trimmed page knows keys follow");
+    }
+
+    #[test]
+    fn an_unpageable_entry_yields_a_metadata_only_root_page_and_a_bounded_dedicated_read() {
+        // A single command whose purpose alone overflows every page budget:
+        // issue #201's unpageable case. The root page is a bounded *success*
+        // carrying the snapshot metadata and the first dedicated command-page
+        // URI; the dedicated surface then gives the explicit bounded
+        // rejection — never an oversized frame, never a silent stall.
+        let m = snapshot();
+        let catalog = wide_catalog(1, &"x".repeat(40_000));
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+            .expect("the metadata-only root page is a bounded success");
+
+        assert!(
+            view.commands.is_empty(),
+            "no entry fits: the root page carries none"
+        );
+        assert_eq!(view.snapshot_id, m.body.snapshot_id.as_str());
+        assert!(!view.corpus_hash.is_empty(), "the corpus hash is kept");
+        assert_eq!(view.sources.len(), 8, "the source metadata is kept");
+        assert_eq!(
+            view.resource_uris,
+            vec![command_page_uri(m.body.snapshot_id.as_str())],
+            "the command-catalog page URI is advertised"
+        );
+        assert!(
+            view.truncated && view.next_cursor.is_some(),
+            "the stream knows an entry follows"
+        );
+
+        // Following the advertised continuation, the dedicated surface gives
+        // the explicit bounded rejection for the unpageable entry.
+        let uri = view.next_page_uri.clone().expect("a continuation URI");
+        let err = read_command_page(&catalog, &m, &uri)
+            .expect_err("the entry is unpageable on the dedicated surface");
+        match err {
+            CommandPageError::EntryTooLarge { key } => {
+                assert_eq!(key, "cmd-0", "the rejection names the unpageable entry")
+            }
+            other => panic!("expected EntryTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_root_page_cites_only_the_emitted_entries_sections_deduplicated() {
+        // Two entries; the first is wide enough that the frame budget emits
+        // only it (issue #201), so the second entry's sections must not
+        // appear, and the first entry's repeated citation is deduplicated in
+        // order.
+        let m = snapshot();
+        let shared = SectionId::from_str("cargo/01-build#build").expect("a valid section");
+        let first_only = SectionId::from_str("cargo/02-test#test").expect("a valid section");
+        let second_only = SectionId::from_str("rustc/01-intro#intro").expect("a valid section");
+        let entries = vec![
+            CommandEntry {
+                key: CommandKey::new("cmd-0").expect("a valid key"),
+                purpose: "x".repeat(20_000),
+                upstream_sections: vec![shared.clone(), first_only.clone(), shared.clone()],
+                syntax: vec![],
+                examples: vec![],
+                prerequisites: vec![],
+                compatibility: vec![],
+                effect_notes: vec![],
+            },
+            CommandEntry {
+                key: CommandKey::new("cmd-1").expect("a valid key"),
+                purpose: "x".repeat(14_000),
+                upstream_sections: vec![second_only.clone()],
+                syntax: vec![],
+                examples: vec![],
+                prerequisites: vec![],
+                compatibility: vec![],
+                effect_notes: vec![],
+            },
+        ];
+        let catalog = CommandCatalog::from_entries(entries);
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold())
+            .expect("the catalog builds");
+
+        // Only the first entry fits: the emitted page is the frame-bounded
+        // prefix, and the continuation points at the second entry.
+        assert_eq!(
+            view.commands.len(),
+            1,
+            "only the first entry fits the budget"
+        );
+        let sid = m.body.snapshot_id.as_str();
+        assert_eq!(
+            view.resource_uris,
+            vec![
+                command_page_uri(sid),
+                section_uri(sid, "cargo/01-build#build"),
+                section_uri(sid, "cargo/02-test#test"),
+            ],
+            "the emitted entry's sections are cited once, in order"
+        );
+        assert!(
+            !view
+                .resource_uris
+                .contains(&section_uri(sid, "rustc/01-intro#intro")),
+            "the unemitted entry's sections are not cited"
+        );
+        assert!(
+            view.truncated,
+            "the second entry follows via the continuation"
         );
     }
 

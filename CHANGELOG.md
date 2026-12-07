@@ -64,6 +64,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads. `CommandPageView` also gained a focused output-schema conformance
   test.
 
+- **The root catalog resource is now bounded on the wire and stays discoverable
+  under wide entries**
+  ([#201](https://github.com/ThiagoEvoa/rust-mcp/issues/201)). The root
+  `rust-docs://catalog` response assembles full command entries and carries the
+  view's escaped JSON as `contents[].text`, but its page was sized against the
+  *unescaped* payload: quote- or backslash-dense purposes could push the escaped
+  payload — and the serialized frame — over the 32 KiB cap, while a single
+  oversized entry made the whole root read fail instead of serving a shorter
+  page. The root page is now measured on its escaped payload against a budget
+  that reserves the frame envelope, emits the largest prefix of entries that
+  fits, and computes its concrete `next_page_uri` and `next_cursor` from the
+  entries actually returned — so following the returned continuation URI
+  resumes the dedicated command-catalog stream exactly where the root stopped,
+  with no skips, duplicates, or repeats. When no entry can fit any page, the
+  root still succeeds as a metadata-only page (snapshot identity, per-source
+  status rows, the command-catalog URI, and a continuation), and the dedicated
+  surface rejects the unpageable entry with a bounded, typed
+  `INTERNAL_ERROR` naming its key — never an oversized frame. The bundled
+  narrow-corpus root page is unchanged, and the five tools, section resources,
+  and the immutable offline snapshot are unaffected.
+
 ## [0.1.0] - 2026-11-19
 
 First public source release of `rust-docs-mcp`, a local stdio MCP server that
