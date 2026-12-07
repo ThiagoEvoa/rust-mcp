@@ -1684,7 +1684,9 @@ mod tests {
 
     use crate::mcp::schema::{SectionResourceView, catalog_resource};
     use crate::model::{CommandEntry, CommandKey, SectionId};
-    use crate::pagination::{Cursor, CursorError, FilterKey, MismatchField, Operation};
+    use crate::pagination::{
+        CatalogCursor, Cursor, CursorError, FilterKey, MismatchField, Operation,
+    };
     use crate::registry::SourceCollection;
     use rmcp::model::ErrorCode;
     use std::str::FromStr;
@@ -3586,6 +3588,22 @@ mod tests {
         assert!(
             matches!(err, CommandPageError::MismatchedSnapshot { .. }),
             "the snapshot binding is checked before the cursor, got {err:?}"
+        );
+        // The same precedence holds for the compact shape (issue #206): its
+        // token carries no snapshot field, so the URI-path snapshot check is
+        // the only binding — a well-formed compact cursor on a foreign-snapshot
+        // URI must still be reported as the URI's own mismatch, never resumed.
+        // This pins the precondition `verify_catalog_cursor` documents: its
+        // compact branch is only ever reached with the path snapshot already
+        // verified.
+        let compact =
+            CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, 0).to_token();
+        let foreign_with_compact = command_page_uri_continuation(foreign.as_str(), &compact);
+        let err = read_command_page(&catalog, &m, &foreign_with_compact, 0)
+            .expect_err("a foreign-snapshot URI with a compact cursor is still a mismatch");
+        assert!(
+            matches!(err, CommandPageError::MismatchedSnapshot { .. }),
+            "the path snapshot is checked before the compact cursor, got {err:?}"
         );
 
         // A raw (unencoded) non-cursor token is a malformed cursor.

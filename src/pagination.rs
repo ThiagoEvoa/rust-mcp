@@ -462,10 +462,11 @@ impl fmt::Display for Cursor {
 /// inside the token duplicated the snapshot id in a URI that must stay within
 /// the 4,096-byte identifier cap
 /// ([`MAX_IDENTIFIER_BYTES`](crate::mcp::protocol_error::MAX_IDENTIFIER_BYTES)).
-/// With a 2,007-byte snapshot id — the longest the
-/// [`SnapshotId`](crate::model::SnapshotId) grammar accepts — the full-form
-/// token drove the advertised continuation URI past that cap, so the server
-/// advertised a link its own reader would reject.
+/// The [`SnapshotId`](crate::model::SnapshotId) grammar constrains an id to a
+/// non-empty URI-safe character set and imposes no length bound, so a long id
+/// is admissible: the reproduction in issue #206 used a 2,007-byte id whose
+/// full-form token drove the concrete continuation URI past that cap, and the
+/// server advertised a link its own reader would reject.
 ///
 /// The two shapes are mutually exclusive through `deny_unknown_fields`: a
 /// full-form token carries `snapshot` and never parses as this, and this shape
@@ -509,8 +510,8 @@ struct CatalogCursorBinding {
 /// The catalog analogue of [`Cursor`]: same marker, version, and typed errors,
 /// but the snapshot binding lives entirely in the URI *path*, so the token
 /// carries only the operation, filter, query, and offset — keeping the
-/// advertised continuation URI small enough even for the longest accepted
-/// snapshot id (see [`CatalogCursorBinding`]).
+/// advertised continuation URI small even for a long snapshot id, which the
+/// id grammar admits without any length bound (see [`CatalogCursorBinding`]).
 ///
 /// Only the command-catalog stream mints this shape: its continuations ride in
 /// `?cursor=` URI components, which the identifier cap bounds. The tool-level
@@ -618,8 +619,16 @@ impl fmt::Display for CatalogCursor {
     }
 }
 
-/// Verify an echoed command-catalog continuation token against the active
-/// snapshot (issue #206), returning the resume offset.
+/// Verify an echoed command-catalog continuation token, returning the resume
+/// offset (issue #206).
+///
+/// The `snapshot_id` argument binds the **full** shape only. The compact
+/// shape carries no snapshot field: its snapshot binding is the URI *path*,
+/// which the command-page reader checks before it verifies any cursor, and
+/// the root catalog surface passes no cursor at all. This function sees only
+/// the token, never the URI, so it cannot reject a compact token whose URI
+/// names a foreign snapshot — verify compact tokens only where that path
+/// binding is already established.
 ///
 /// The token is read in either accepted shape:
 ///
@@ -630,13 +639,14 @@ impl fmt::Display for CatalogCursor {
 ///   against `snapshot_id`.
 ///
 /// The shapes are mutually exclusive (`deny_unknown_fields`), so the read is
-/// unambiguous: a compact token that parses is authoritative — a foreign
-/// compact cursor is a typed [`CursorError::Mismatch`], never reinterpreted as
-/// full-form garbage. Anything that is not compact falls back to the full
-/// form, and a token that is neither is [`CursorError::Malformed`]. Both
-/// shapes bind the same operation ([`Operation::Catalog`]), filter
-/// ([`FilterKey::all`]), and absence of a query, so the two discovery surfaces
-/// and the reader can never drift apart.
+/// unambiguous: a compact token that parses is authoritative — a compact
+/// token bound to a different operation, filter, or query is a typed
+/// [`CursorError::Mismatch`], never reinterpreted as full-form garbage.
+/// Anything that is not compact falls back to the full form, and a token that
+/// is neither is [`CursorError::Malformed`]. Both shapes bind the same
+/// operation ([`Operation::Catalog`]), filter ([`FilterKey::all`]), and
+/// absence of a query, so the two discovery surfaces and the reader can never
+/// drift apart.
 pub fn verify_catalog_cursor(token: &str, snapshot_id: &SnapshotId) -> Result<usize, CursorError> {
     match CatalogCursor::from_token(token) {
         Ok(cursor) => cursor.verify(Operation::Catalog, &FilterKey::all(), None),
