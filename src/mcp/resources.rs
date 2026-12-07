@@ -100,7 +100,9 @@ use crate::mcp::schema::{
     CatalogResourceView, CommandEntryView, CommandPageView, SectionView, SourceStatusView,
 };
 use crate::model::{SectionId, SnapshotId, SnapshotManifest};
-use crate::pagination::{Cursor, CursorError, FilterKey, MAX_RESPONSE_BYTES, Operation};
+use crate::pagination::{
+    CatalogCursor, CursorError, FilterKey, MAX_RESPONSE_BYTES, Operation, verify_catalog_cursor,
+};
 use crate::provenance::{Instant, StaleThreshold};
 use crate::reads::ReadError;
 use crate::search::SectionIndex;
@@ -455,8 +457,8 @@ fn render_section_resource(view: &SectionView) -> String {
 /// Mirrors the [043] [`crate::commands::CommandInventory`] the catalog resource
 /// serves, but over the snapshot's section ids instead of the command catalog's
 /// keys, so a caller discovers every section resource across pages rather than
-/// receiving one silent full dump. The page is snapshot-bound (its [`Cursor`]
-/// ([`crate::pagination::Cursor`]) binds the active snapshot, so a cursor minted
+/// receiving one silent full dump. The page is snapshot-bound (its
+/// [`crate::pagination::Cursor`] binds the active snapshot, so a cursor minted
 /// under another snapshot or operation is a [`CursorError::Mismatch`]) and
 /// bounded on two counts a caller cannot bypass: the item `limit` (via the shared
 /// [`crate::pagination::clamp_query_limit`]) and the [`MAX_RESPONSE_BYTES`] cap
@@ -537,7 +539,8 @@ fn section_resource_page_bytes(
 ///
 /// The URIs come from the snapshot's own [`Section`]s (each a validated
 /// [`SectionId`], so URI-safe by construction) and are paged under the `[037]`
-/// [`Cursor`] / [`CursorError`] / [`FilterKey`] / [`MAX_RESPONSE_BYTES`] primitives,
+/// [`crate::pagination::Cursor`] / [`CursorError`] / [`crate::pagination::FilterKey`]
+/// / [`MAX_RESPONSE_BYTES`] primitives,
 /// bound to `Operation::Catalog` with a `sections` filter (disjoint from the
 /// command-catalog page, which uses the `all` filter) and the active snapshot, so
 /// a caller walks every section resource across pages with an explicit
@@ -741,8 +744,11 @@ fn catalog_entry_view_from(entry: &crate::model::CommandEntry) -> CommandEntryVi
 ///
 /// Returns an [`AppError`] when the active snapshot cannot be serialised for its
 /// content hash, when the continuation cursor is malformed or mismatched (a
-/// typed [`CursorError`] mapped here), or when even the metadata-only root page
-/// exceeds the response budget.
+/// typed [`CursorError`] mapped here), when even the metadata-only root page
+/// exceeds the response budget, or when the concrete continuation URI would
+/// exceed the identifier cap and cannot be advertised readably (issue #206's
+/// publish-time guard — the message carries the byte counts only, never the raw
+/// snapshot id).
 pub fn catalog_resource_view(
     manifest: &SnapshotManifest,
     catalog: &CommandCatalog,
@@ -819,6 +825,28 @@ pub fn catalog_resource_view(
         ));
     }
 
+    // 5. The publish-time guard (issue #206): the concrete continuation URI is
+    //    measured against the identifier cap before it is advertised. A root
+    //    page whose continuation would exceed the cap is never published — the
+    //    same server would reject the link on read — so the read surfaces a
+    //    bounded, typed rejection instead. The message carries the byte counts
+    //    only, never the raw snapshot id or the over-cap URI.
+    if let Some(uri) = view.next_page_uri.as_deref()
+        && uri.len() > MAX_IDENTIFIER_BYTES
+    {
+        return Err(AppError::runtime_start(
+            format!(
+                "catalog resource continuation URI would be {} bytes \
+                 (snapshot id {} bytes), over the {MAX_IDENTIFIER_BYTES}-byte \
+                 identifier cap; the catalog cannot advertise a readable \
+                 continuation",
+                uri.len(),
+                report.snapshot_id.as_str().len()
+            ),
+            None,
+        ));
+    }
+
     Ok(view)
 }
 
@@ -858,17 +886,19 @@ fn root_catalog_view(
     }
 
     // 2. The continuation: minted whenever keys follow the emitted prefix, at
-    //    the offset where the prefix ended. It reuses the same
-    //    [`Operation::Catalog`] / [`FilterKey::all`] / no-query / snapshot
-    //    binding the command-page reader verifies, so the two discovery
-    //    surfaces and the reader can never drift apart.
+    //    the offset where the prefix ended. It is the compact continuation
+    //    (issue #206): the URI path already carries the snapshot binding, so
+    //    the token no longer duplicates a kilobyte-long snapshot id twice. It
+    //    reuses the same [`Operation::Catalog`] / [`FilterKey::all`] /
+    //    no-query binding the command-page reader verifies (the snapshot
+    //    binding is checked from the URI path before the token parses), so the
+    //    two discovery surfaces and the reader can never drift apart.
     let more_follow = start.saturating_add(commands.len()) < total_keys;
     let (next_cursor, next_page_uri) = if more_follow {
-        let token = Cursor::mint(
+        let token = CatalogCursor::mint(
             Operation::Catalog,
             &FilterKey::all(),
             None,
-            snapshot_id,
             start + commands.len(),
         )
         .to_token();
@@ -1119,18 +1149,22 @@ fn catalog_payload_bytes(view: &CatalogResourceView) -> usize {
     }
 }
 
+/// The RFC 3986 unreserved byte set: the characters a percent-encoded component
+/// may carry raw. Shared by [`percent_encode`] (which passes them through) and
+/// [`is_percent_encoded_component`] (which accepts them raw in a query value).
+const URI_UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+
 /// Percent-encode a cursor token for a URI query component.
 ///
-/// Every byte outside the RFC 3986 unreserved set (`A-Za-z0-9-._~`) becomes
+/// Every byte outside the RFC 3986 unreserved set ([`URI_UNRESERVED`]) becomes
 /// `%XX` (uppercase hex). Byte-level, so a multi-byte UTF-8 character encodes
 /// as its UTF-8 bytes. The inverse of [`percent_decode`]: a token encoded here
 /// always round-trips through the command-page URI's `?cursor=` component.
 fn percent_encode(input: &str) -> String {
-    const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &byte in input.as_bytes() {
-        if UNRESERVED.contains(&byte) {
+        if URI_UNRESERVED.contains(&byte) {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -1141,17 +1175,50 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Whether `value` is a well-formed percent-encoded query component: every byte
+/// is RFC 3986 unreserved ([`URI_UNRESERVED`]) or a `%XX` escape with two
+/// ASCII hex digits (either case — matching [`percent_decode`]'s `to_digit(16)`
+/// leniency).
+///
+/// The raw-value gate (issue #206) runs on the raw component *before*
+/// percent-decoding: a raw ASCII space, tab, `+`, or any other character
+/// outside the unreserved set (and not percent-encoded) is rejected here, so
+/// the server never accepts — and never echoes back — a continuation link
+/// whose raw form a client could not reproduce verbatim. The charset gate
+/// upstream already rejects the characters JSON escaping would expand; this
+/// gate closes the remaining raw-value surface (a raw space is escaping-neutral
+/// but still not a valid encoded component).
+fn is_percent_encoded_component(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                // A complete, well-formed escape: `%` plus two ASCII hex digits.
+                if i + 2 >= bytes.len() {
+                    return false;
+                }
+                if !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                    return false;
+                }
+                i += 3;
+            }
+            b if URI_UNRESERVED.contains(&b) => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Percent-decode a URI query component.
 ///
 /// Strict about `%XX` escapes (each must be a valid hex-digit pair — `to_digit`
-/// parses only ASCII hex digits) and lenient about raw characters (a
-/// well-formed token is fully encoded, so a raw character is either
-/// unreserved or rejected downstream by the cursor parser). This leniency is
-/// cap-safe: the caller's charset gate has already rejected every character
-/// whose JSON escaping would expand, so a raw character surviving it cannot
-/// grow the echoed URI past the envelope arithmetic. A non-UTF-8 decode
-/// result is [`None`]: the caller reports a typed malformed URI, never a
-/// panic.
+/// parses only ASCII hex digits) and lenient about raw characters: the caller's
+/// [`is_percent_encoded_component`] gate has already rejected every raw
+/// character outside the RFC 3986 unreserved set, so a raw character surviving
+/// it is unreserved and cannot grow the echoed URI past the envelope
+/// arithmetic. A non-UTF-8 decode result is [`None`]: the caller reports a
+/// typed malformed URI, never a panic.
 fn percent_decode(input: &str) -> Option<String> {
     let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
     let mut chars = input.chars();
@@ -1172,9 +1239,14 @@ fn percent_decode(input: &str) -> Option<String> {
 /// `token` as a percent-encoded `?cursor=` component.
 ///
 /// The token is the very continuation the catalog resource's own inventory
-/// minted for this page (the same [`Operation::Catalog`] / [`FilterKey::all`] /
-/// no-query / snapshot binding [`read_command_page`] verifies), so the two
-/// discovery surfaces and the reader can never drift apart.
+/// minted for this page (the same [`Operation::Catalog`](crate::pagination::Operation) /
+/// [`FilterKey::all`](crate::pagination::FilterKey) / no-query / snapshot
+/// binding [`read_command_page`] verifies), so the two discovery surfaces and
+/// the reader can never drift apart. The concrete encoded URI is what the
+/// publish-time guard (issue #206) measures before it is advertised: a
+/// continuation whose full form would exceed the identifier cap is never
+/// published — the read surfaces the bounded
+/// [`CommandPageError::ContinuationUriTooLarge`] instead.
 fn command_page_uri_continuation(snapshot_id: &str, token: &str) -> String {
     format!(
         "{}?cursor={}",
@@ -1220,8 +1292,11 @@ struct CommandPageUri {
 /// segment other than `commands` (including an extra path segment); a `#`
 /// fragment anywhere; a second `?`; a `&`-joined pair (a duplicate `cursor`
 /// key is a duplicate pair); a missing `=`; a key other than `cursor`; an
-/// empty value; an empty decoded token; an invalid percent-escape; a non-UTF-8
-/// decode result.
+/// empty value; a raw value character outside the RFC 3986 unreserved set and
+/// not percent-encoded (a raw space, tab, `+`, … — the #206 value gate, so the
+/// server never accepts a continuation link its own grammar would not
+/// reproduce); an invalid percent-escape; a non-UTF-8 decode result; an empty
+/// decoded token.
 ///
 /// The snapshot binding and the cursor are *not* checked here:
 /// [`read_command_page`] checks the snapshot binding first, then the cursor,
@@ -1241,8 +1316,11 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
     //    [`char::is_control`] set (the C0/C1 control characters) plus those
     //    two; a server-issued command-page URI never carries any of them (its
     //    token is fully percent-encoded), so the gate rejects only crafted
-    //    input. A raw space is deliberately *not* rejected: it is
-    //    escaping-neutral, so it cannot grow the echoed URI past the cap.
+    //    input. A raw space is escaping-neutral here (it cannot grow the
+    //    echoed URI past the cap), so this gate lets it through; the #206
+    //    value gate (step 4) rejects it in the query value, so a
+    //    continuation link a client could not reproduce verbatim is never
+    //    accepted.
     if uri.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err(malformed(uri));
     }
@@ -1268,8 +1346,11 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
         return Err(malformed(uri));
     }
     // 4. The query is exactly one `cursor=<percent-encoded-token>` pair: no
-    //    second `?`, no `&`-joined pair, a non-empty value that decodes
-    //    strictly to a non-empty token.
+    //    second `?`, no `&`-joined pair, a non-empty value that is a
+    //    well-formed percent-encoded component (the #206 raw-value gate: a
+    //    raw space, tab, `+`, or any other character outside the RFC 3986
+    //    unreserved set — checked on the raw component *before* decoding) and
+    //    decodes strictly to a non-empty token.
     let cursor_token = match query {
         None => None,
         Some(query) => {
@@ -1278,6 +1359,9 @@ fn parse_command_page_uri(uri: &str) -> Result<CommandPageUri, CommandPageError>
             }
             let (key, value) = query.split_once('=').ok_or_else(|| malformed(uri))?;
             if key != "cursor" || value.is_empty() {
+                return Err(malformed(uri));
+            }
+            if !is_percent_encoded_component(value) {
                 return Err(malformed(uri));
             }
             let token = percent_decode(value).ok_or_else(|| malformed(uri))?;
@@ -1319,6 +1403,17 @@ pub enum CommandPageError {
     /// Maps to `INTERNAL_ERROR` — an operational condition of the corpus, not
     /// caller input.
     EntryTooLarge { key: String },
+    /// The page's concrete continuation URI exceeds the identifier cap
+    /// ([`MAX_IDENTIFIER_BYTES`](crate::mcp::protocol_error::MAX_IDENTIFIER_BYTES)):
+    /// publishing it would advertise a link the same server rejects on read
+    /// (issue #206). The bounded, typed rejection at the deliberate
+    /// documented boundary — carried as the two byte counts only, never the
+    /// raw snapshot id or the URI. Maps to `INTERNAL_ERROR` — an operational
+    /// condition of a stored snapshot, not caller input.
+    ContinuationUriTooLarge {
+        uri_bytes: usize,
+        snapshot_id_bytes: usize,
+    },
 }
 
 impl fmt::Display for CommandPageError {
@@ -1345,6 +1440,19 @@ impl fmt::Display for CommandPageError {
                  the catalog cannot be enumerated under the {MAX_RESPONSE_BYTES}-byte \
                  response cap"
             ),
+            // The byte counts only: neither the raw snapshot id nor the
+            // over-cap URI is echoed (the id can be kilobytes, and the URI
+            // itself is the artifact being rejected).
+            Self::ContinuationUriTooLarge {
+                uri_bytes,
+                snapshot_id_bytes,
+            } => write!(
+                f,
+                "command-catalog continuation URI would be {uri_bytes} bytes \
+                 (snapshot id {snapshot_id_bytes} bytes), over the \
+                 {MAX_IDENTIFIER_BYTES}-byte identifier cap; the page cannot advertise \
+                 a readable continuation"
+            ),
         }
     }
 }
@@ -1358,7 +1466,9 @@ impl ProtocolError for CommandPageError {
                 ErrorClass::InvalidParams
             }
             Self::Cursor(err) => err.error_class(),
-            Self::EntryTooLarge { .. } => ErrorClass::Internal,
+            Self::EntryTooLarge { .. } | Self::ContinuationUriTooLarge { .. } => {
+                ErrorClass::Internal
+            }
         }
     }
 
@@ -1366,7 +1476,7 @@ impl ProtocolError for CommandPageError {
         match self {
             Self::MalformedUri { .. } | Self::MismatchedSnapshot { .. } => self.to_string(),
             Self::Cursor(err) => err.message(),
-            Self::EntryTooLarge { .. } => self.to_string(),
+            Self::EntryTooLarge { .. } | Self::ContinuationUriTooLarge { .. } => self.to_string(),
         }
     }
 
@@ -1376,6 +1486,13 @@ impl ProtocolError for CommandPageError {
             Self::MismatchedSnapshot { uri } => Some(json!({ "uri": uri.clone() })),
             Self::Cursor(err) => err.data(),
             Self::EntryTooLarge { key } => Some(json!({ "key": key.clone() })),
+            Self::ContinuationUriTooLarge {
+                uri_bytes,
+                snapshot_id_bytes,
+            } => Some(json!({
+                "uri_bytes": uri_bytes,
+                "snapshot_id_bytes": snapshot_id_bytes,
+            })),
         }
     }
 }
@@ -1412,8 +1529,19 @@ fn command_page_payload_bytes(view: &CommandPageView) -> usize {
 /// resource's own inventory mints ([`Operation::Catalog`] /
 /// [`FilterKey::all`] / no query / the active snapshot): a foreign or
 /// malformed cursor is a typed [`CommandPageError::Cursor`], and a URI naming
-/// a foreign snapshot is [`CommandPageError::MismatchedSnapshot`]. Total and
+/// a foreign snapshot is [`CommandPageError::MismatchedSnapshot`]. Both the
+/// compact continuation this reader mints and the pre-#206 full-form cursor
+/// parse through the shared [`verify_catalog_cursor`] helper, so producer and
+/// reader enforce one length and query-encoding contract. Total and
 /// pure: no filesystem, no process, no network.
+///
+/// # Continuation URI cap (issue #206)
+///
+/// The concrete `?cursor=` continuation URI is measured against the
+/// identifier cap before publication: a page that would advertise an
+/// over-cap link yields the bounded [`CommandPageError::ContinuationUriTooLarge`]
+/// instead — a successful response never advertises a link this same session
+/// would reject.
 ///
 /// # Frame budget and the request id (issue #205)
 ///
@@ -1440,13 +1568,13 @@ pub fn read_command_page(
     }
     // 3. The continuation: a well-formed token, verified against the same
     //    operation/filter/query/snapshot binding the catalog resource mints.
+    //    The shared dual-parse helper (issue #206) reads both the compact
+    //    continuation this reader itself mints and the pre-#206 full-form
+    //    cursor, still accepted for compatibility.
     let start = match parsed.cursor_token.as_deref() {
         None => 0,
         Some(token) => {
-            let cursor = Cursor::from_token(token).map_err(CommandPageError::Cursor)?;
-            cursor
-                .verify(Operation::Catalog, &FilterKey::all(), None, snapshot_id)
-                .map_err(CommandPageError::Cursor)?
+            verify_catalog_cursor(token, snapshot_id).map_err(CommandPageError::Cursor)?
         }
     };
 
@@ -1479,15 +1607,15 @@ pub fn read_command_page(
         let candidate_cursor = if is_last {
             None
         } else {
+            // The compact continuation (issue #206): a small, snapshot-free
+            // token, because the URI path already carries the snapshot binding
+            // the full-form token used to duplicate — the raw full form made
+            // the concrete URI exceed the identifier cap for long stored
+            // snapshot ids. The concrete encoded URI is measured against the
+            // cap before publication (the guard after the greedy loop).
             Some(
-                Cursor::mint(
-                    Operation::Catalog,
-                    &FilterKey::all(),
-                    None,
-                    snapshot_id,
-                    start + k + 1,
-                )
-                .to_token(),
+                CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, start + k + 1)
+                    .to_token(),
             )
         };
         let mut candidate_commands = chosen.clone();
@@ -1521,6 +1649,22 @@ pub fn read_command_page(
         k += 1;
     }
 
+    // 5. The publish-time guard (issue #206): measure the concrete encoded
+    //    continuation URI before it is advertised. A page whose continuation
+    //    would exceed the identifier cap is never published — the same server
+    //    would reject the link on read — so the read surfaces a bounded,
+    //    typed error instead. This is the deliberate documented boundary:
+    //    snapshots accepted and stored under the id grammar stay loadable,
+    //    and only the URI publication is bounded.
+    if let Some(uri) = next_page_uri.as_deref()
+        && uri.len() > MAX_IDENTIFIER_BYTES
+    {
+        return Err(CommandPageError::ContinuationUriTooLarge {
+            uri_bytes: uri.len(),
+            snapshot_id_bytes: snapshot_id.as_str().len(),
+        });
+    }
+
     Ok(CommandPageView {
         snapshot_id: snapshot_id.as_str().to_string(),
         commands: chosen,
@@ -1540,7 +1684,7 @@ mod tests {
 
     use crate::mcp::schema::{SectionResourceView, catalog_resource};
     use crate::model::{CommandEntry, CommandKey, SectionId};
-    use crate::pagination::{CursorError, MismatchField, Operation};
+    use crate::pagination::{Cursor, CursorError, FilterKey, MismatchField, Operation};
     use crate::registry::SourceCollection;
     use rmcp::model::ErrorCode;
     use std::str::FromStr;
@@ -2871,12 +3015,14 @@ mod tests {
             );
         }
         // The gate rejects only those characters: a canonical URI — and one
-        // carrying raw unreserved characters or a raw trailing space, both
-        // escaping-neutral and therefore cap-safe — still parses.
+        // carrying raw unreserved characters, escaping-neutral and therefore
+        // cap-safe — still parses. A raw space in the cursor value is also
+        // escaping-neutral, but the #206 raw-value gate rejects it there (it
+        // is not a valid encoded component), so it no longer appears in this
+        // list; the value-gate test below covers it.
         let still_parses = [
             base.clone(),
             format!("{base}?cursor=abc"),
-            format!("{base}?cursor=abc def"),
             format!("{base}?cursor=a-b_c.d~e"),
         ];
         for uri in &still_parses {
@@ -2885,6 +3031,223 @@ mod tests {
                 "'{uri}' must still parse"
             );
         }
+    }
+
+    #[test]
+    fn the_command_page_value_gate_rejects_raw_invalid_query_characters() {
+        // #206: the raw-value gate runs on the raw query component *before*
+        // percent-decoding. Every byte of the value must be RFC 3986
+        // unreserved or a complete `%XX` escape; a raw character outside the
+        // unreserved set — a raw space, tab, `+`, `*` — is a typed
+        // `MalformedUri`, so the server never accepts (and never echoes) a
+        // continuation link its own grammar would not reproduce. The
+        // incomplete-escape and non-hex cases (`%2`, `%zz`) land here too —
+        // the same `MalformedUri` outcome the malformed table already pinned,
+        // now reached through the gate rather than the decode path.
+        let m = snapshot();
+        let sid = m.body.snapshot_id.as_str();
+        let base = command_page_uri(sid);
+        let rejected = [
+            format!("{base}?cursor=abc def"),  // a raw ASCII space
+            format!("{base}?cursor=abc\tdef"), // a raw tab
+            format!("{base}?cursor=abc+def"),  // a raw `+`
+            format!("{base}?cursor=abc*def"),  // a raw `*`
+            format!("{base}?cursor=abc%7"),    // a truncated escape
+            format!("{base}?cursor=%zz"),      // a non-hex escape
+        ];
+        for uri in &rejected {
+            let err = match parse_command_page_uri(uri) {
+                Ok(_) => panic!("'{uri}' must be rejected by the value gate"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, CommandPageError::MalformedUri { .. }),
+                "'{uri}' is MalformedUri, got {err:?}"
+            );
+        }
+        // The gate accepts exactly the encoded-component grammar: raw
+        // unreserved characters, and `%XX` escapes in either hex case (the
+        // same leniency `percent_decode`'s `to_digit(16)` has always had). A
+        // server-issued continuation is fully percent-encoded and always
+        // passes the gate.
+        let accepted = [
+            format!("{base}?cursor=a-b_c.d~e"),
+            format!("{base}?cursor=%2f"),
+            format!("{base}?cursor=%2F"),
+            format!("{base}?cursor=%7B%22kind%22%3A%22rmcp-cursor%22%7D"),
+        ];
+        for uri in &accepted {
+            assert!(
+                parse_command_page_uri(uri).is_ok(),
+                "'{uri}' must pass the value gate"
+            );
+        }
+    }
+
+    // ===== issue #206: the continuation URI cap ===========================
+    //
+    // A stored snapshot's id is unbounded by the id grammar, so a long id
+    // used to push the full-form continuation URI past the identifier cap:
+    // the server advertised a link it rejected on read. The compact
+    // continuation plus the publish-time guard close that gap — these tests
+    // pin both the readable walk and the deliberate bounded boundary.
+
+    /// A snapshot manifest identical to the bundled one except its top-level
+    /// `snapshot_id` — the long-ID fixture (issue #206). Derived by
+    /// substituting only the id in the committed JSON, so the catalog,
+    /// sections, and everything else stay byte-identical; the id is valid
+    /// under the grammar, reproducing a previously stored long-id snapshot.
+    fn snapshot_with_id(id: &str) -> SnapshotManifest {
+        let mut value: Value =
+            serde_json::from_str(crate::bundled::JSON).expect("the bundled JSON parses");
+        value["snapshot_id"] = Value::String(id.to_string());
+        let json = serde_json::to_string(&value).expect("the substituted JSON serialises");
+        SnapshotManifest::from_json_str(&json).expect("the long-id manifest validates")
+    }
+
+    #[test]
+    fn a_long_snapshot_id_keeps_advertised_continuations_readable() {
+        // Issue #206 AC1 at the unit seam: a 2,007-byte snapshot id (valid
+        // under the id grammar, so a previously stored snapshot stays
+        // loadable) used to make every advertised continuation URI exceed the
+        // identifier cap. With the compact continuation both the root and the
+        // dedicated reader advertise readable URIs, and the dedicated walk
+        // runs to completion with no skips, duplicates, or repeated pages.
+        let id = "a".repeat(2007);
+        let m = snapshot_with_id(&id);
+        let catalog = served_catalog(&m);
+        let all_keys = catalog.keys();
+
+        // The root catalog's advertised continuation is within the cap.
+        let view = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
+            .expect("the long-id catalog builds");
+        assert!(view.truncated, "the bundled catalog page is truncated");
+        let root_uri = view
+            .next_page_uri
+            .clone()
+            .expect("a truncated catalog advertises the next-page URI");
+        assert!(
+            root_uri.len() <= MAX_IDENTIFIER_BYTES,
+            "the root continuation is within the identifier cap: {} bytes",
+            root_uri.len()
+        );
+
+        // The dedicated command-page reader's first page advertises the same
+        // bounded form.
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        let page = read_command_page(&catalog, &m, &base, 0).expect("the first page reads");
+        assert!(page.truncated, "the dedicated page is truncated");
+        assert!(
+            page.next_page_uri
+                .as_deref()
+                .is_some_and(|uri| uri.len() <= MAX_IDENTIFIER_BYTES),
+            "the dedicated continuation is within the identifier cap"
+        );
+
+        // The root continuation resumes exactly where the root stopped.
+        let page2 = read_command_page(&catalog, &m, &root_uri, 0)
+            .expect("the root continuation is readable");
+        assert_eq!(
+            page2.commands[0].key,
+            all_keys[view.commands.len()],
+            "the root continuation resumes after the emitted prefix"
+        );
+
+        // The dedicated walk from the base runs to completion: every
+        // advertised URI stays within the cap, the concatenated keys
+        // reproduce the catalog order exactly (no skips, duplicates, or
+        // repeated pages), and the final page carries no continuation of
+        // either form.
+        let mut walked: Vec<String> = Vec::new();
+        let mut uri = base.clone();
+        let last;
+        loop {
+            let p = read_command_page(&catalog, &m, &uri, 0)
+                .unwrap_or_else(|err| panic!("'{uri}' must read: {err:?}"));
+            for entry in &p.commands {
+                assert!(
+                    !walked.contains(&entry.key),
+                    "no duplicate across pages: {}",
+                    entry.key
+                );
+                walked.push(entry.key.clone());
+            }
+            match p.next_page_uri {
+                Some(next) => {
+                    assert!(
+                        next.len() <= MAX_IDENTIFIER_BYTES,
+                        "every advertised continuation is within the cap: {} bytes",
+                        next.len()
+                    );
+                    uri = next;
+                }
+                None => {
+                    last = p;
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            walked, all_keys,
+            "the walk reproduces the catalog order exactly"
+        );
+        assert!(
+            last.next_cursor.is_none(),
+            "the final page carries no raw continuation"
+        );
+        assert!(
+            last.next_page_uri.is_none(),
+            "the final page carries no continuation URI"
+        );
+    }
+
+    #[test]
+    fn the_continuation_guard_fires_when_the_uri_would_exceed_the_cap() {
+        // The deliberate documented boundary (issue #206): a 4,000-byte
+        // snapshot id is valid under the id grammar and the base URI itself
+        // fits the cap, but the concrete continuation URI does not — so the
+        // dedicated read surfaces the bounded `ContinuationUriTooLarge`
+        // (byte counts only, never the raw id) and the root read surfaces the
+        // bounded `AppError`, instead of publishing a link this same server
+        // would reject.
+        let id = "b".repeat(4000);
+        let m = snapshot_with_id(&id);
+        let catalog = served_catalog(&m);
+        let base = command_page_uri(m.body.snapshot_id.as_str());
+        assert!(
+            base.len() <= MAX_IDENTIFIER_BYTES,
+            "the base URI itself fits the cap: {} bytes",
+            base.len()
+        );
+        let err = read_command_page(&catalog, &m, &base, 0)
+            .expect_err("the over-cap continuation is rejected");
+        match err {
+            CommandPageError::ContinuationUriTooLarge {
+                uri_bytes,
+                snapshot_id_bytes,
+            } => {
+                assert_eq!(snapshot_id_bytes, 4000, "the id byte count is reported");
+                assert!(
+                    uri_bytes > MAX_IDENTIFIER_BYTES,
+                    "the reported URI exceeds the cap: {uri_bytes}"
+                );
+            }
+            other => panic!("expected the continuation guard, got {other:?}"),
+        }
+        let root_err = catalog_resource_view(&m, &catalog, None, None, as_of(), threshold(), 0)
+            .expect_err("the over-cap root continuation is rejected");
+        // The root layer maps it to a bounded `AppError` whose message names
+        // the byte counts only — never the raw snapshot id.
+        use crate::mcp::protocol_error::ProtocolError;
+        let message = root_err.message();
+        assert!(
+            message.contains("4000"),
+            "the message names the id byte count: {message}"
+        );
+        assert!(
+            !message.contains("bbbb"),
+            "the message never echoes the raw snapshot id: {message}"
+        );
     }
 
     #[test]
@@ -3113,14 +3476,7 @@ mod tests {
             .cursor_token
             .as_deref()
             .expect("the advertised URI carries a cursor");
-        let cursor = Cursor::from_token(token).expect("the advertised cursor is well-formed");
-        let offset = cursor
-            .verify(
-                Operation::Catalog,
-                &FilterKey::all(),
-                None,
-                &m.body.snapshot_id,
-            )
+        let offset = verify_catalog_cursor(token, &m.body.snapshot_id)
             .expect("the advertised cursor verifies against the catalog binding");
         assert_eq!(
             offset,
@@ -3255,7 +3611,8 @@ mod tests {
         // The [048] contract maps each variant to its version-aware code:
         // malformed/foreign are caller-input problems (INVALID_PARAMS), a
         // cursor error delegates to `CursorError`'s own class, and an
-        // unpageable entry is an operational condition (INTERNAL_ERROR).
+        // unpageable entry or an over-cap continuation URI (issue #206) is
+        // an operational condition (INTERNAL_ERROR).
         use rmcp::model::ProtocolVersion;
         let version = Some(&ProtocolVersion::V_2025_11_25);
 
@@ -3295,5 +3652,22 @@ mod tests {
         // The data payload carries the server-controlled key.
         let data = too_large.data().expect("the data payload");
         assert_eq!(data["key"], json!("cargo huge"));
+
+        // The over-cap continuation URI (issue #206) is likewise an
+        // operational condition (INTERNAL_ERROR): the data payload carries
+        // the byte counts only — never the raw snapshot id or the over-cap
+        // URI itself.
+        let continuation = CommandPageError::ContinuationUriTooLarge {
+            uri_bytes: MAX_IDENTIFIER_BYTES + 95,
+            snapshot_id_bytes: 4000,
+        };
+        assert_eq!(continuation.error_class(), ErrorClass::Internal);
+        assert_eq!(
+            continuation.protocol_error(version).code,
+            ErrorCode::INTERNAL_ERROR
+        );
+        let data = continuation.data().expect("the data payload");
+        assert_eq!(data["uri_bytes"], json!(MAX_IDENTIFIER_BYTES + 95));
+        assert_eq!(data["snapshot_id_bytes"], json!(4000));
     }
 }

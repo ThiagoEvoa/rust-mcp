@@ -451,6 +451,206 @@ impl fmt::Display for Cursor {
 }
 
 // ---------------------------------------------------------------------------
+// Compact command-catalog continuations (issue #206)
+// ---------------------------------------------------------------------------
+
+/// The compact command-catalog continuation binding (issue #206).
+///
+/// This is [`CursorBinding`] with the snapshot identity **removed**: the
+/// snapshot is already carried in the *path* of the continuation URI
+/// (`rust-docs://snapshots/{snapshot}/commands`), so embedding it a second time
+/// inside the token duplicated the snapshot id in a URI that must stay within
+/// the 4,096-byte identifier cap
+/// ([`MAX_IDENTIFIER_BYTES`](crate::mcp::protocol_error::MAX_IDENTIFIER_BYTES)).
+/// With a 2,007-byte snapshot id — the longest the
+/// [`SnapshotId`](crate::model::SnapshotId) grammar accepts — the full-form
+/// token drove the advertised continuation URI past that cap, so the server
+/// advertised a link its own reader would reject.
+///
+/// The two shapes are mutually exclusive through `deny_unknown_fields`: a
+/// full-form token carries `snapshot` and never parses as this, and this shape
+/// carries no `snapshot` and never parses as full-form.
+/// [`verify_catalog_cursor`] is the single reader of both: it tries this
+/// compact shape first and falls back to [`Cursor`] for cursors already issued
+/// in the full form, so compatibility with already-issued cursors is kept.
+///
+/// Same kind marker ([`CURSOR_KIND`]) and version ([`CURSOR_VERSION`]) as
+/// [`CursorBinding`], and the same typed [`CursorError`]s. The snapshot check
+/// is absent here because the reader checks the URI-path binding first — and
+/// this shape has no snapshot field to check.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CatalogCursorBinding {
+    /// The format marker ([`CURSOR_KIND`]); a foreign token fails to match it.
+    kind: String,
+    /// The binding format version; a version this build does not know is
+    /// [`CursorError::Malformed`].
+    version: u8,
+    /// The operation the cursor belongs to (the command stream always mints
+    /// [`Operation::Catalog`]; the field stays explicit so the shape is
+    /// identical to the full form's).
+    op: Operation,
+    /// The canonical filter key (the command stream always mints
+    /// [`FilterKey::all`]; explicit for the same reason).
+    filter: String,
+    /// The validated query this cursor's result stream was minted for, or
+    /// `None` — the command catalog carries no query, so this is always `None`
+    /// in practice. Kept in the shape so a token minted without the field
+    /// still parses and a crafted one that carries a query is a typed
+    /// mismatch, never a silent continuation.
+    #[serde(default)]
+    query: Option<String>,
+    /// The resume position: an index into the catalog's key stream.
+    offset: usize,
+}
+
+/// The compact command-catalog continuation cursor (issue #206).
+///
+/// The catalog analogue of [`Cursor`]: same marker, version, and typed errors,
+/// but the snapshot binding lives entirely in the URI *path*, so the token
+/// carries only the operation, filter, query, and offset — keeping the
+/// advertised continuation URI small enough even for the longest accepted
+/// snapshot id (see [`CatalogCursorBinding`]).
+///
+/// Only the command-catalog stream mints this shape: its continuations ride in
+/// `?cursor=` URI components, which the identifier cap bounds. The tool-level
+/// cursors (`search_docs`, `get_api_checklist`, `get_section`) never ride in
+/// URIs, so they keep the full form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogCursor {
+    binding: CatalogCursorBinding,
+}
+
+impl CatalogCursor {
+    /// Mint a compact continuation for the command-catalog stream. Total over
+    /// every well-formed input (it never fails): `offset` is the resume
+    /// position in the catalog's key stream.
+    pub fn mint(op: Operation, filter: &FilterKey, query: Option<&str>, offset: usize) -> Self {
+        CatalogCursor {
+            binding: CatalogCursorBinding {
+                kind: CURSOR_KIND.to_string(),
+                version: CURSOR_VERSION,
+                op,
+                filter: filter.as_str().to_string(),
+                query: query.map(str::to_string),
+                offset,
+            },
+        }
+    }
+
+    /// The opaque token the server hands to a client: the compact JSON of the
+    /// binding. Total over every well-formed [`CatalogCursor`] (our bindings
+    /// always serialize), so it never panics.
+    pub fn to_token(&self) -> String {
+        // Our binding is always well-formed, so serialization cannot fail; the
+        // `expect` documents that invariant rather than hiding a real error.
+        serde_json::to_string(&self.binding)
+            .expect("a well-formed CatalogCursorBinding always serializes to JSON")
+    }
+
+    /// Parse and validate a client-echoed token into a [`CatalogCursor`].
+    ///
+    /// Returns [`CursorError::Malformed`] for anything that is not a
+    /// well-formed *compact* `rust-docs-mcp` cursor of the current version
+    /// (invalid JSON, wrong marker, an unknown version, or an unexpected
+    /// shape — including the full form, which carries the `snapshot` field this
+    /// shape rejects). Never panics on any input.
+    pub fn from_token(token: &str) -> Result<Self, CursorError> {
+        let binding: CatalogCursorBinding =
+            serde_json::from_str(token).map_err(|_| CursorError::Malformed(token.to_string()))?;
+        if binding.kind != CURSOR_KIND {
+            return Err(CursorError::Malformed(token.to_string()));
+        }
+        if binding.version != CURSOR_VERSION {
+            return Err(CursorError::Malformed(format!(
+                "cursor version {} is not supported (this build knows version {CURSOR_VERSION})",
+                binding.version
+            )));
+        }
+        Ok(CatalogCursor { binding })
+    }
+
+    /// Resume this cursor against the command-catalog call, returning the
+    /// resume offset.
+    ///
+    /// The cursor must already be well-formed (call [`from_token`] first, or
+    /// mint it yourself). If the bound operation, filter, or query differs,
+    /// this returns a typed [`CursorError::Mismatch`] naming the field; the
+    /// snapshot is not bound here — the reader checks the URI-path binding
+    /// first. Distinct from "no more results": a mismatch is a *foreign*
+    /// cursor, while an exhausted stream is simply a call whose next cursor is
+    /// `None`.
+    ///
+    /// The bound **query** is checked last, exactly like [`Cursor::verify`]:
+    /// the command catalog carries no query, so a bound query is either absent
+    /// (the norm) or a crafted anomaly; either way the exact comparison decides
+    /// and the report redacts the query text ([`CursorError::query_mismatch`]).
+    pub fn verify(
+        &self,
+        op: Operation,
+        filter: &FilterKey,
+        query: Option<&str>,
+    ) -> Result<usize, CursorError> {
+        if self.binding.op != op {
+            return Err(CursorError::Mismatch {
+                field: MismatchField::Operation,
+                expected: format!("{op:?}"),
+                found: format!("{:?}", self.binding.op),
+            });
+        }
+        if self.binding.filter != filter.as_str() {
+            return Err(CursorError::Mismatch {
+                field: MismatchField::Filter,
+                expected: filter.as_str().to_string(),
+                found: self.binding.filter.clone(),
+            });
+        }
+        if self.binding.query.as_deref() != query {
+            return Err(CursorError::query_mismatch());
+        }
+        Ok(self.binding.offset)
+    }
+}
+
+impl fmt::Display for CatalogCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_token())
+    }
+}
+
+/// Verify an echoed command-catalog continuation token against the active
+/// snapshot (issue #206), returning the resume offset.
+///
+/// The token is read in either accepted shape:
+///
+/// * the **compact** shape ([`CatalogCursor`]) this server mints — the URI
+///   path already binds the snapshot, so the token carries no snapshot field;
+/// * the **full** shape ([`Cursor`]) of cursors issued before the compact form
+///   — the token carries its own snapshot binding, which is checked here
+///   against `snapshot_id`.
+///
+/// The shapes are mutually exclusive (`deny_unknown_fields`), so the read is
+/// unambiguous: a compact token that parses is authoritative — a foreign
+/// compact cursor is a typed [`CursorError::Mismatch`], never reinterpreted as
+/// full-form garbage. Anything that is not compact falls back to the full
+/// form, and a token that is neither is [`CursorError::Malformed`]. Both
+/// shapes bind the same operation ([`Operation::Catalog`]), filter
+/// ([`FilterKey::all`]), and absence of a query, so the two discovery surfaces
+/// and the reader can never drift apart.
+pub fn verify_catalog_cursor(token: &str, snapshot_id: &SnapshotId) -> Result<usize, CursorError> {
+    match CatalogCursor::from_token(token) {
+        Ok(cursor) => cursor.verify(Operation::Catalog, &FilterKey::all(), None),
+        Err(_) => {
+            // Not the compact shape (or not readable at all): fall back to the
+            // full form, which additionally binds the snapshot identity in the
+            // token itself.
+            let cursor = Cursor::from_token(token)?;
+            cursor.verify(Operation::Catalog, &FilterKey::all(), None, snapshot_id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Task [037] AC1: the 32 KiB cap, measured on the real serialized page
 // ---------------------------------------------------------------------------
 
@@ -1125,6 +1325,171 @@ mod tests {
         match err {
             CursorError::Mismatch { field, .. } => assert_eq!(field, MismatchField::Snapshot),
             other => panic!("expected a snapshot mismatch, got {other:?}"),
+        }
+    }
+
+    // --- issue #206: the compact command-catalog continuation ---------------
+    //
+    // The catalog's continuation URI embeds the token in a `?cursor=`
+    // component that must stay within the identifier cap, so the catalog mints
+    // a compact shape whose binding lives in the URI path instead of the
+    // token. These tests pin the compact shape, its mutual exclusivity with
+    // the full form, and the dual-parse reader both shapes go through.
+
+    #[test]
+    fn a_compact_catalog_cursor_round_trips_and_drops_the_snapshot() {
+        let c = CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, 7);
+        let token = c.to_token();
+        let back = CatalogCursor::from_token(&token).expect("a minted token is well-formed");
+        assert_eq!(back, c, "mint -> token -> parse must be identity");
+        assert!(
+            token.contains(CURSOR_KIND),
+            "the token carries the marker: {token}"
+        );
+        assert!(
+            !token.contains("snapshot"),
+            "the compact token carries no snapshot field: {token}"
+        );
+        // The offset rides back out through `verify`, the only reader-facing
+        // accessor: a cursor that verifies against its own binding resumes at
+        // the offset it was minted with.
+        assert_eq!(
+            c.verify(Operation::Catalog, &FilterKey::all(), None)
+                .expect("the minted binding verifies against itself"),
+            7,
+            "the minted cursor resumes at its minted offset"
+        );
+        // The compact token is strictly smaller than the full form for the
+        // same binding — the size the URI cap has to absorb.
+        let full = Cursor::mint(
+            Operation::Catalog,
+            &FilterKey::all(),
+            None,
+            &snap("snap-a"),
+            7,
+        );
+        assert!(
+            token.len() < full.to_token().len(),
+            "the compact token ({}) is smaller than the full one ({})",
+            token.len(),
+            full.to_token().len()
+        );
+    }
+
+    #[test]
+    fn a_compact_cursor_verifies_to_its_offset() {
+        let c = CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, 3);
+        let offset = c
+            .verify(Operation::Catalog, &FilterKey::all(), None)
+            .expect("an identical binding verifies");
+        assert_eq!(offset, 3);
+    }
+
+    #[test]
+    fn the_compact_and_full_shapes_are_mutually_exclusive() {
+        // A full-form token carries `snapshot`, which the compact shape
+        // rejects (deny_unknown_fields) — and vice versa.
+        let full = Cursor::mint(
+            Operation::Catalog,
+            &FilterKey::all(),
+            None,
+            &snap("snap-a"),
+            1,
+        );
+        let compact = CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, 1);
+        let full_token = full.to_token();
+        let compact_token = compact.to_token();
+        assert!(
+            matches!(
+                CatalogCursor::from_token(&full_token),
+                Err(CursorError::Malformed(_))
+            ),
+            "the full form never parses as compact"
+        );
+        assert!(
+            matches!(
+                Cursor::from_token(&compact_token),
+                Err(CursorError::Malformed(_))
+            ),
+            "the compact form never parses as full"
+        );
+    }
+
+    #[test]
+    fn verify_catalog_cursor_reads_both_shapes_and_rejects_foreign_ones() {
+        let sid = snap("snap-a");
+
+        // The compact shape verifies against the catalog binding.
+        let compact = CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), None, 5);
+        assert_eq!(
+            verify_catalog_cursor(&compact.to_token(), &sid).expect("compact verifies"),
+            5
+        );
+
+        // The full shape (already-issued cursors) still verifies.
+        let full = Cursor::mint(Operation::Catalog, &FilterKey::all(), None, &sid, 9);
+        assert_eq!(
+            verify_catalog_cursor(&full.to_token(), &sid).expect("full verifies"),
+            9
+        );
+
+        // A full-form token from another snapshot is a snapshot mismatch.
+        let foreign = Cursor::mint(
+            Operation::Catalog,
+            &FilterKey::all(),
+            None,
+            &snap("snap-b"),
+            9,
+        );
+        match verify_catalog_cursor(&foreign.to_token(), &sid)
+            .expect_err("a foreign-snapshot full cursor cannot resume this one")
+        {
+            CursorError::Mismatch { field, .. } => {
+                assert_eq!(field, MismatchField::Snapshot)
+            }
+            other => panic!("expected a snapshot mismatch, got {other:?}"),
+        }
+
+        // A compact token from another operation is an operation mismatch —
+        // reported directly, never reinterpreted as full-form garbage.
+        let wrong_op = CatalogCursor::mint(Operation::Search, &FilterKey::all(), None, 5);
+        match verify_catalog_cursor(&wrong_op.to_token(), &sid)
+            .expect_err("a wrong-op compact cursor cannot resume the catalog")
+        {
+            CursorError::Mismatch { field, .. } => {
+                assert_eq!(field, MismatchField::Operation)
+            }
+            other => panic!("expected an operation mismatch, got {other:?}"),
+        }
+
+        // A compact token from another filter is a filter mismatch.
+        let wrong_filter =
+            CatalogCursor::mint(Operation::Catalog, &FilterKey::source("cargo"), None, 5);
+        match verify_catalog_cursor(&wrong_filter.to_token(), &sid)
+            .expect_err("a wrong-filter compact cursor cannot resume the catalog")
+        {
+            CursorError::Mismatch { field, .. } => assert_eq!(field, MismatchField::Filter),
+            other => panic!("expected a filter mismatch, got {other:?}"),
+        }
+
+        // Garbage is neither shape: a full-parse Malformed, never a panic.
+        match verify_catalog_cursor("not-a-cursor", &sid).expect_err("garbage is rejected") {
+            CursorError::Malformed(_) => {}
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_compact_cursor_bound_to_a_query_is_a_query_mismatch() {
+        // The command catalog carries no query; a crafted compact token that
+        // carries one is a typed mismatch, never a silent continuation.
+        let c = CatalogCursor::mint(Operation::Catalog, &FilterKey::all(), Some("q"), 5);
+        match c
+            .verify(Operation::Catalog, &FilterKey::all(), None)
+            .expect_err("a query-bound compact cursor cannot resume the catalog")
+        {
+            CursorError::Mismatch { field, .. } => assert_eq!(field, MismatchField::Query),
+            other => panic!("expected a query mismatch, got {other:?}"),
         }
     }
 

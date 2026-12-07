@@ -2826,6 +2826,18 @@ fn hand_built_catalog_token(op: &str, snapshot: &str, offset: usize) -> String {
     )
 }
 
+/// A hand-built, well-formed *compact-form* catalog continuation token
+/// (issue #206) bound to `op` at `offset` — the shape the catalog resource mints
+/// for its URI continuations. The compact binding carries no snapshot field (the
+/// URI path carries the snapshot binding), so a foreign-cursor proof varies
+/// exactly one bound field, as with the full-form helper.
+fn hand_built_compact_catalog_token(op: &str, offset: usize) -> String {
+    format!(
+        "{{\"kind\":\"rmcp-cursor\",\"version\":1,\"op\":\"{op}\",\"filter\":\"all\",\
+         \"query\":null,\"offset\":{offset}}}"
+    )
+}
+
 /// Parse the JSON payload a successful `resources/read` response carries in
 /// `contents[0].text`, failing with `context` on any shape mismatch.
 fn resource_text_payload(response: &Value, context: &str) -> Value {
@@ -3137,9 +3149,9 @@ async fn command_catalog_page_is_readable_and_walkable_over_stdio() {
 /// #199: the command-catalog page's typed rejections are bounded,
 /// version-appropriate `INVALID_PARAMS` errors over the real stdio surface —
 /// a malformed cursor token, a duplicate `cursor` query key, a wrong-operation
-/// token, a wrong-snapshot token, a foreign-snapshot URI, and an over-cap URI.
-/// A valid page still reads after every rejection: none of them corrupts the
-/// session.
+/// token, a wrong-snapshot token, a foreign-snapshot URI, an over-cap URI, and
+/// a compact-form token bound to another operation (issue #206). A valid page
+/// still reads after every rejection: none of them corrupts the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_catalog_page_rejections_are_bounded_errors_over_stdio() {
     let mut client = Client::new().await;
@@ -3239,6 +3251,27 @@ async fn command_catalog_page_rejections_are_bounded_errors_over_stdio() {
         "an over-cap command-catalog URI is INVALID_PARAMS",
     );
 
+    // 7. A compact-form continuation bound to another operation (issue #206):
+    //    the compact token carries its own operation binding, so a foreign one
+    //    is a typed mismatch naming the bound field — never silently
+    //    reinterpreted as the full form.
+    let token = hand_built_compact_catalog_token("search", 0);
+    let uri = format!(
+        "{catalog_uri}?cursor={}",
+        percent_encode_cursor_token(&token)
+    );
+    let response = client.read_resource(&uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a compact wrong-operation cursor is INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["field"],
+        json!("operation"),
+        "the compact wrong-operation error names the bound field: {response}"
+    );
+
     // The session is still healthy: a valid page reads after every rejection.
     let response = client.read_resource(&catalog_uri).await;
     assert_eq!(
@@ -3265,8 +3298,10 @@ async fn command_catalog_page_rejections_are_bounded_errors_over_stdio() {
 /// typed malformed-URI error: the complete frame stays under the cap at the
 /// identifier-cap boundary and mid-cursor, and the session stays healthy. A
 /// trailing raw space is escaping-neutral (JSON escaping is a no-op for it),
-/// so it cannot grow the echoed URI past the cap: that URI still reads, also
-/// within the cap.
+/// but issue #206's raw-value gate now rejects it as an invalid cursor
+/// encoding: a bounded `INVALID_PARAMS` naming the offending URI, so the
+/// server never accepts a continuation link its own grammar would not
+/// reproduce.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_page_control_character_uris_are_bounded_rejections_over_stdio() {
     let mut client = Client::new().await;
@@ -3322,20 +3357,21 @@ async fn command_page_control_character_uris_are_bounded_rejections_over_stdio()
         "the max-effort rejection echoes the offending URI: {response}"
     );
 
-    // 5. A trailing raw space is escaping-neutral, so the read still succeeds
-    //    and the frame stays under the cap.
+    // 5. A trailing raw space (issue #206): escaping-neutral, but the
+    //    raw-value gate rejects it before any percent decoding — a bounded
+    //    INVALID_PARAMS naming the offending URI, not a successful read of a
+    //    link the same build would not reproduce.
     let uri = format!("{prefix} ");
     let response = client.read_resource(&uri).await;
-    assert_eq!(
-        response.get("error"),
-        None,
-        "a cursor with a trailing raw space still reads: {response}"
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a cursor with a trailing raw space is a bounded INVALID_PARAMS",
     );
-    let bytes = serialized_frame_bytes(&response);
-    assert!(
-        bytes <= MAX_RESPONSE_BYTES,
-        "the trailing-space page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
-         but was {bytes} bytes"
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(uri),
+        "the trailing-space rejection echoes the offending URI: {response}"
     );
 
     // The session is still healthy: a valid page reads after every rejection.
@@ -3350,6 +3386,134 @@ async fn command_page_control_character_uris_are_bounded_rejections_over_stdio()
         bytes <= MAX_RESPONSE_BYTES,
         "the valid page frame must stay under the {MAX_RESPONSE_BYTES}-byte cap, \
          but was {bytes} bytes"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #206: the raw-value gate and the compact continuation, over the wire.
+//
+// The cursor query value must be supported URI encoding before percent
+// decoding: a raw ASCII space or a raw tab inside the value is a bounded
+// `INVALID_PARAMS` naming the offending URI — the grammar the server
+// reproduces when it mints a continuation, so a link a client could not
+// reproduce verbatim is never accepted. A server-issued compact continuation
+// still returns the right next page, and the same session reads it after each
+// invalid request.
+// ---------------------------------------------------------------------------
+
+/// #206 (AC2): a raw ASCII space and a raw tab in the cursor query each return
+/// a bounded `INVALID_PARAMS` naming the offending URI; a server-issued
+/// continuation still returns the right next page, and the same session can
+/// read it after the invalid requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_space_and_tab_cursors_are_rejected_and_the_continuation_still_reads() {
+    let mut client = Client::new().await;
+    let catalog_uri = format!("rust-docs://snapshots/{SNAPSHOT_ID}/commands");
+
+    // 1. The base page is truncated against the bundled corpus, so the server
+    //    mints a real compact continuation: take the advertised
+    //    `next_page_uri` and the raw token it percent-encodes.
+    let base = client.read_resource(&catalog_uri).await;
+    let base_payload = resource_text_payload(&base, "the base command-catalog page");
+    assert_eq!(
+        base_payload["truncated"],
+        json!(true),
+        "the bundled corpus splits at the default limit, so the base page is truncated"
+    );
+    let next_uri = base_payload["next_page_uri"]
+        .as_str()
+        .expect("the truncated page advertises its concrete continuation URI");
+    let raw_token = base_payload["next_cursor"]
+        .as_str()
+        .expect("the truncated page also carries the raw cursor token");
+    assert!(
+        next_uri.starts_with(&format!("{catalog_uri}?cursor=")),
+        "the continuation is the catalog URI carrying the percent-encoded \
+         token, got {next_uri}"
+    );
+    assert!(
+        next_uri.len() <= MAX_IDENTIFIER_BYTES,
+        "the advertised continuation stays within the identifier cap: {} bytes",
+        next_uri.len()
+    );
+
+    // The ground truth the right next page must match: the full ordered
+    // inventory `list_sources` advertises, and the base page's own keys.
+    let list = client.call_tool("list_sources", json!({})).await;
+    assert_eq!(list.get("error"), None, "list_sources must succeed: {list}");
+    let inventory: Vec<String> = list["result"]["structuredContent"]["commands"]
+        .as_array()
+        .expect("list_sources carries the command keys")
+        .iter()
+        .filter_map(|key| key.as_str().map(str::to_string))
+        .collect();
+    let base_keys: Vec<String> = base_payload["commands"]
+        .as_array()
+        .expect("the base page carries command entries")
+        .iter()
+        .filter_map(|entry| entry["key"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        base_keys.len() < inventory.len(),
+        "the base page is a strict prefix of the inventory: {} of {} keys",
+        base_keys.len(),
+        inventory.len()
+    );
+
+    // 2. A raw ASCII space inside the cursor query: the value is otherwise a
+    //    valid encoding of a valid server-issued token — the only defect is
+    //    the raw character — so the value gate must reject it, bounded and
+    //    naming the offending URI.
+    let encoded = percent_encode_cursor_token(raw_token);
+    let space_uri = format!(
+        "{catalog_uri}?cursor={}",
+        encoded.replacen("rmcp-cursor", "rmcp cursor", 1)
+    );
+    let response = client.read_resource(&space_uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a raw space in the cursor query is a bounded INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(space_uri),
+        "the raw-space rejection echoes the offending URI: {response}"
+    );
+
+    // 3. A raw tab inside the cursor query: same shape, same rejection.
+    let tab_uri = format!(
+        "{catalog_uri}?cursor={}",
+        encoded.replacen("rmcp-cursor", "rmcp\tcursor", 1)
+    );
+    let response = client.read_resource(&tab_uri).await;
+    assert_bounded_error(
+        &response,
+        -32602,
+        "a raw tab in the cursor query is a bounded INVALID_PARAMS",
+    );
+    assert_eq!(
+        response["error"]["data"]["uri"],
+        json!(tab_uri),
+        "the raw-tab rejection echoes the offending URI: {response}"
+    );
+
+    // 4. The same session still reads the server-issued continuation: it
+    //    returns the right next page, resuming immediately after the base page
+    //    in catalog order — after both invalid requests, on one session.
+    let resumed = client.read_resource(next_uri).await;
+    let resumed_payload = resource_text_payload(&resumed, "the server-issued continuation");
+    let resumed_first_key = resumed_payload["commands"]
+        .as_array()
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry["key"].as_str())
+        .expect("the resumed page carries entries");
+    assert_eq!(
+        resumed_first_key,
+        inventory.get(base_keys.len()).cloned().unwrap_or_default(),
+        "the continuation resumes immediately after the base page"
     );
 
     client.close_and_wait_clean().await;

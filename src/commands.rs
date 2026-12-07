@@ -70,7 +70,7 @@ use crate::model::{
 };
 use crate::pagination::{
     Cursor, CursorError, FilterKey, Item, MAX_RESPONSE_BYTES, Operation, ResponsePage,
-    clamp_query_limit, paginate_items,
+    clamp_query_limit, paginate_items, verify_catalog_cursor,
 };
 use crate::provenance::{Instant, StaleThreshold};
 use crate::reads::{ReadError, SectionRead, get_section_indexed};
@@ -2780,6 +2780,14 @@ fn inventory_page_bytes(
 /// another operation/filter/snapshot is a [`CursorError::Mismatch`]; a malformed
 /// token is [`CursorError::Malformed`] — never a panic, never a wrong page.
 ///
+/// The supplied cursor is read through the shared [`verify_catalog_cursor`]
+/// helper (issue #206), which accepts both the compact continuation the catalog
+/// resource mints and the full-form cursor this layer mints, so producer and
+/// reader enforce one length and query-encoding contract. This layer's own
+/// `next_cursor` stays the full form: it is consumed in-process (never carried
+/// in a URI component), so the identifier-cap pressure the compact form exists
+/// for does not apply here.
+///
 /// Total and pure: it returns a typed [`CursorError`] (never panics) and a fixed
 /// catalog plus snapshot yields a fixed page. It touches no network, no
 /// filesystem, and no process.
@@ -2793,15 +2801,15 @@ pub fn command_inventory(
     let op = Operation::Catalog;
     let filter = FilterKey::all();
 
-    // AC1/AC2: resume from a cursor this layer minted, rejecting a foreign /
-    // malformed one; `None` is the first page (offset 0).
+    // AC1/AC2: resume from a cursor this layer (or the catalog resource's own
+    // compact continuation) minted, rejecting a foreign / malformed one;
+    // `None` is the first page (offset 0). The shared dual-parse helper reads
+    // both accepted shapes (issue #206), so the two discovery surfaces and the
+    // reader enforce one length and query-encoding contract. Query-less
+    // operation (the command-catalog inventory); no query binding.
     let start = match cursor {
         None => 0,
-        Some(token) => {
-            let cursor = Cursor::from_token(token)?;
-            // Query-less operation (the command-catalog inventory); no query binding.
-            cursor.verify(op, &filter, None, &snapshot_id)?
-        }
+        Some(token) => verify_catalog_cursor(token, &snapshot_id)?,
     };
 
     let all = catalog.keys();
