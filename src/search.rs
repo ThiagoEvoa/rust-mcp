@@ -357,14 +357,20 @@ fn insert_heading_forms(token: &str, forms: &mut BTreeSet<String>) {
     }
 }
 
-/// The simple-plural `y` stem of a lower-cased token (issue #173): a word
-/// ending in `ies` is also indexed under its `y` form (`dependencies` ->
-/// `dependency`), so a query written in the singular still reaches the
-/// plural's sections. The guard mirrors [`insert_heading_forms`]' plural rule;
-/// short words (`ties`, `dies`) are left intact.
+/// The simple-plural stems of a lower-cased token (issue #173): a word ending
+/// in `ies` is also indexed under its `y` form (`dependencies` ->
+/// `dependency`), and a regular `-s` plural is also indexed under its singular
+/// form (`declarations` -> `declaration`, `modules` -> `module`), so a query
+/// written in the singular still reaches a section written in the plural. The
+/// guard mirrors [`insert_heading_forms`]' plural rule: a stem is only formed
+/// when the word is longer than four characters, ends in `s`, and is not an
+/// `ss`-ending word (`access`, `class` are not English plurals); short words
+/// (`ties`, `dies`, `this`, `was`) are left intact.
 fn simple_plural_stem(lower: &str) -> Option<String> {
     if lower.len() > 4 && lower.ends_with("ies") {
         Some(format!("{}y", &lower[..lower.len() - 3]))
+    } else if lower.len() > 4 && lower.ends_with('s') && !lower.ends_with("ss") {
+        Some(lower[..lower.len() - 1].to_string())
     } else {
         None
     }
@@ -881,9 +887,10 @@ impl SectionIndex {
             // tiers, which compare structured fields verbatim.
             let mut freqs: BTreeMap<String, usize> = BTreeMap::new();
             // issue #173: the simple-plural aliases of this document's words
-            // (`dependencies` also indexes under `dependency`), merged into the
-            // frequencies below. The aliases never change `doc_lens`: they are
-            // a retrieval aid, not document content.
+            // (`dependencies` also indexes under `dependency`; `declarations`
+            // under `declaration`), merged into the frequencies below. The
+            // aliases never change `doc_lens`: they are a retrieval aid, not
+            // document content.
             let mut aliases: BTreeMap<String, usize> = BTreeMap::new();
             for t in &tokens {
                 let term = t.as_str().to_ascii_lowercase();
@@ -2008,6 +2015,55 @@ mod tests {
             !got.iter().any(|s| s.contains("style-guide")),
             "a no-overlap section must not match `cargo build`; got {got:?}"
         );
+    }
+
+    /// A singular query term reaches a section written in the plural (issue
+    /// #173, review correction): `declarations` also indexes under
+    /// `declaration`, so "module declaration" retrieves a section whose body
+    /// only carries the plural form. The exact plural form still matches too —
+    /// the alias is additive, never a replacement.
+    #[test]
+    fn a_singular_query_term_reaches_a_plural_written_section() {
+        let manifest = snapshot(vec![section(
+            "cargo",
+            "items",
+            "probeX",
+            "module declarations must come before other items",
+            &[],
+            &[],
+            &[],
+        )]);
+        let index = SectionIndex::build(&manifest);
+        let singular = Hit::section_ids(&index.search("module declaration"));
+        assert!(
+            singular.iter().any(|s| s.contains("items")),
+            "the singular query term must reach the plural-written section; got {singular:?}"
+        );
+        let plural = Hit::section_ids(&index.search("module declarations"));
+        assert!(
+            plural.iter().any(|s| s.contains("items")),
+            "the exact plural form must still match; got {plural:?}"
+        );
+    }
+
+    /// The plural-stem guards: regular `-s` plurals stem to their singular,
+    /// `ies` plurals stem to `y`, and non-plural endings (`ss`, short words)
+    /// are left intact so "access" never indexes under a bogus "acces".
+    #[test]
+    fn plural_stem_guards_keep_non_plurals_intact() {
+        assert_eq!(
+            simple_plural_stem("declarations"),
+            Some("declaration".to_string())
+        );
+        assert_eq!(
+            simple_plural_stem("dependencies"),
+            Some("dependency".to_string())
+        );
+        assert_eq!(simple_plural_stem("access"), None);
+        assert_eq!(simple_plural_stem("class"), None);
+        assert_eq!(simple_plural_stem("this"), None);
+        assert_eq!(simple_plural_stem("ties"), None);
+        assert_eq!(simple_plural_stem("declaration"), None);
     }
 
     /// Token preservation end-to-end through the index: the atomic forms the

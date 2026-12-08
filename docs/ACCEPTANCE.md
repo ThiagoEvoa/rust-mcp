@@ -43,7 +43,7 @@ were produced over; a corpus change re-pins it.
 
 | Metric | Measured | §11 target | Met? |
 | --- | --- | --- | --- |
-| Section-identity top-5 recall (issue #173 gate) | **37 / 41 = 90.2%** | ≥ 90% | **Yes** |
+| Section-identity top-5 recall (issue #173 gate) | **38 / 42 = 90.5%** | ≥ 90% | **Yes** |
 | Source-level top-5 recall (supporting evidence) | **44 / 45 = 97.8%** | — | — |
 | Canonical-first (exact-match) | **10 / 10 = 100%** | — | **Yes** |
 | Cases measured (criterion 5) | **45 / 45** | all | **Yes** |
@@ -58,29 +58,40 @@ reading the shipped content rather than by looking at what the ranking returns
 lint id), the structured fields the case's category designates (**canonical-first**:
 does the top-1 carry the literal token the query names?).
 
-**Section-identity top-5 recall is 37/41 = 90.2%, meeting issue #173's 90%
+**Section-identity top-5 recall is 38/42 = 90.5%, meeting issue #173's 90%
 gate.** Issue #173 measures *section identity*, not source membership: each
 case carries its shipped-section identities in
 [`src/eval.rs`](../src/eval.rs), reviewed independently by reading the shipped
 corpus rather than by looking at what the ranking returns. The ranking changes
 of #173 — the `primary_code` sort key (a `C-CONV` query ranks its own
 explanation first), the named-source affinity, the heading-match and
-title-match lifts, and the query-side heading-form expansion — lifted the
-measured section-level recall to **37/41 = 90.2%**, over the ≥ 90% gate. The
-gate is a **threshold, not a pinned score**: any honest measurement that meets
-the target passes the build, and a regression drops it.
+title-match lifts, and the query-side heading-form expansion — plus the review
+round-1 correction (a singular query term now also reaches sections written in
+the regular plural, so `module declaration` retrieves the `items` section that
+says "module **declarations**"), lifted the measured section-level recall to
+**38/42 = 90.5%**, over the ≥ 90% gate. The gate is a **threshold, not a
+pinned score**: any honest measurement that meets the target passes the build,
+and a regression drops it.
 
 Four labeled cases miss the section gate — **E-007, E-028, E-031, E-040** —
-cross-source natural-language queries whose top-5 results land elsewhere. Four
-more cases are recorded **content gaps** (**E-008, E-010, E-039, E-043**): no
-section of the shipped corpus legitimately answers them, so they are excluded
-from the section-recall denominator and reported by name rather than counted as
-passes. These are genuine retrieval-quality limitations of the cross-source
-ranking — recorded honestly in the emitted report, not faked and not a harness
-artifact. The §11 retrieval-quality targets are stated "for the full corpus";
-the shipped bundled seed is an offline subset, and these numbers are the
-*measured* result over that shipped artifact, recorded here so the target's
-status is not claimed on curated fixtures.
+cross-source natural-language queries whose top-5 results land elsewhere. Three
+more cases are recorded **content gaps** (**E-008, E-039, E-043**): no section
+of the shipped corpus legitimately answers them, so they are excluded from the
+section-recall denominator and reported by name rather than counted as passes.
+These are genuine retrieval-quality limitations of the cross-source ranking —
+recorded honestly in the emitted report, not faked and not a harness artifact.
+The fourth previously-excluded case, **E-010** ("Do module declarations and use
+statements have to come before everything else?"), was adjudicated in review
+round 1 as **partially answered**: the module-declaration half is legitimately
+answered by `style-guide/items#items` ("use statements, and module declarations
+( `mod foo;` ) must come before other items"), while the field-ordering half
+remains a genuine gap (no shipped section covers struct-field ordering). The
+case is therefore counted as a **hit** on `style-guide/items#items` — which the
+plural-stem correction retrieves — rather than excluded, and the adjudication is
+recorded with the evidence in `src/eval.rs`. The §11 retrieval-quality targets
+are stated "for the full corpus"; the shipped bundled seed is an offline subset,
+and these numbers are the *measured* result over that shipped artifact, recorded
+here so the target's status is not claimed on curated fixtures.
 
 **Canonical-first is 10/10** — every exact-match case (guideline code, command
 name, lint id) ranks a section carrying the literal token first. The exact-match
@@ -258,9 +269,9 @@ to the targets, with a graceful-exit assertion + the full-corpus caveat**:
   meets ([046] PR #119, "Meet retrieval quality targets"). **Since issue #156 the
   eval set is run over the shipped corpus** ([`src/acceptance.rs`](../src/acceptance.rs),
   [`tests/acceptance.rs`](../tests/acceptance.rs)): section-identity top-5
-  recall is **37/41 = 90.2%** (meets issue #173's 90% gate — reported honestly
-  with the four remaining misses and four recorded content gaps named) and
-  canonical-first is **10/10**; see the
+  recall is **38/42 = 90.5%** (meets issue #173's 90% gate — reported honestly
+  with the four remaining misses and three recorded content gaps named, plus the
+  E-010 partial adjudication) and canonical-first is **10/10**; see the
   [measured-over-the-shipped-corpus section](#measured-over-the-shipped-corpus-issue-156)
   for the numbers, the miss breakdown, and the corpus identity.
 - **Exact `C-CONV` returns its upstream explanation first; conversion names, API
@@ -317,12 +328,16 @@ corpus"; the shipped corpus comfortably meets them, and the full-corpus figures
   remain to be recorded. See [`docs/PERFORMANCE.md`](./PERFORMANCE.md).
 - **Top-5 recall (retrieval quality) — section-level gate met, four cross-source
   misses remain.** Section-identity top-5 recall over the shipped corpus is
-  **90.2%** (37/41), meeting issue #173's ≥ 90% gate after the #173 ranking
+  **90.5%** (38/42), meeting issue #173's ≥ 90% gate after the #173 ranking
   changes (primary-guideline-explanation ranking, named-source affinity,
-  heading/title-match lifts). The four remaining misses are cross-source
-  natural-language queries (E-007, E-028, E-031, E-040); four further cases are
-  recorded **content gaps** (E-008, E-010, E-039, E-043) that no section of the
-  shipped corpus legitimately answers and are excluded from the denominator;
+  heading/title-match lifts) and the review round-1 plural-stem correction.
+  The four remaining misses are cross-source natural-language queries (E-007,
+  E-028, E-031, E-040); three further cases are recorded **content gaps**
+  (E-008, E-039, E-043) that no section of the shipped corpus legitimately
+  answers and are excluded from the denominator, and E-010 is adjudicated as a
+  partial hit (the module-declaration half is answered by
+  `style-guide/items#items`; the field-ordering half remains a gap) — each
+  adjudication is recorded with its evidence in `src/eval.rs`;
   canonical-first is **10/10**.
   This layer **reports the remaining misses honestly** rather than claiming the
   target on curated fixtures; further cross-source ranking / query expansion is a

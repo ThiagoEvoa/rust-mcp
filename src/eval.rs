@@ -288,6 +288,14 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what documentation comment style is conventional in Rust?",
         expected_labels: &["style/comments"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F2): no section of the
+        // shipped corpus addresses documentation *comment style*. Verified
+        // against the shipped snapshot: zero style-guide sections mention doc
+        // comments (`///`, `//!`, "doc comment", "documentation comment"), and
+        // the api-guidelines `documentation` sections (C-CRATE-DOC, C-EXAMPLE,
+        // C-HIDDEN, …) prescribe doc *content* practice, not comment style.
+        // The exclusion stands on that evidence; the query's comment-style half
+        // is genuinely unanswered by the shipped corpus.
         shipped_sections: &[],
     },
     EvalCase {
@@ -311,7 +319,18 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what field and module declaration ordering does the style guide recommend?",
         expected_labels: &["style/ordering"],
         rank_target: RankTarget::Top5,
-        shipped_sections: &[],
+        // Label adjudication (review round 1, R1-F1): the query is compound.
+        // Its *field*-ordering half is a genuine content gap (zero shipped
+        // sections pair "field" with ordering), but its *module-declaration*
+        // half is answered: `style-guide/items#items` explicitly prescribes it
+        // ("use statements, and module declarations … must come before other
+        // items. Put imports before module declarations."). A labeled relevant
+        // section EXISTS in the shipped corpus, so this is a recall case, not a
+        // content gap — the earlier empty label was an illegitimate exclusion
+        // that inflated the gate denominator. Reclassified per the review's
+        // evidence; the ranking fix (plural stems in the posting index) is what
+        // now retrieves the labeled section for this query.
+        shipped_sections: &["style-guide/items#items"],
     },
     // --- cargo (9): six canonical command-name cases, two workflow queries,
     //     one ordinary query
@@ -644,6 +663,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what are the Clippy lint groups such as correctness and style?",
         expected_labels: &["clippy/lint-groups"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F3): legitimate. A
+        // regex over all 910 shipped section bodies finds zero mentions of
+        // "lint group" or a `correctness` group — the shipped clippy catalog
+        // carries 11 lint sections only. Recorded as a gap, never a pass.
         shipped_sections: &[],
     },
     EvalCase {
@@ -689,6 +712,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do intra-documentation links work?",
         expected_labels: &["rustdoc/links"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F3): legitimate. The
+        // only rustdoc sources shipped are command-line-arguments and
+        // write-documentation/documentation-tests; a regex over all 910 shipped
+        // section bodies finds zero "intra-doc"/"intra doc" mentions. Recorded
+        // as a gap, never a pass.
         shipped_sections: &[],
     },
     EvalCase {
