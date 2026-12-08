@@ -295,6 +295,81 @@ const EXACT_BOOST_COMMAND: f64 = 3.0;
 /// match.
 const TOOL_AFFINITY_BOOST: f64 = 5.0;
 
+/// Additive lift for a section whose *heading* names a token the query uses,
+/// in any of the forms [`insert_heading_forms`] expands it to (itself,
+/// hyphenated parts, simple-plural stem), case-insensitively. This is the
+/// "boost headings … over body text" signal of `plan.md` §6: a heading match
+/// is a strong relevance signal (the section is *about* the term), but it
+/// stays additive — the exact-match tiers and the primary-guideline rule
+/// above remain the categorical guarantees, and the affinity boost above
+/// remains the stronger source-level signal.
+const HEADING_MATCH_BOOST: f64 = 2.0;
+
+/// The largest number of sections whose headings may share a heading form
+/// before it stops counting as a distinctive heading signal (issue #173). A
+/// form shared by more sections than this — a chapter breadcrumb such as the
+/// rustc `Command-line Arguments` heading (~83 sections) or boilerplate such
+/// as `options` (~410) — does not lift a section, so a dense reference page
+/// cannot crowd out the section a query actually asks about. Distinctive
+/// forms (`toolchains`: 3, `edition`: 7, `clippy`: 4) still lift.
+const HEADING_FORM_MAX_DF: usize = 50;
+
+/// Additive lift for a section that is the *landing page* of a source the
+/// query explicitly names — the section whose heading breadcrumb is the
+/// document title itself (issue #173). The exact-match tier does not gate it:
+/// a bare tool verb (`rustc`, `rustfmt`, `rustdoc`, …) may carry the command
+/// tier ("rustc" alone names its command page), yet the named tool's landing
+/// page is still the answer to "what options does rustc accept", and this
+/// lift puts it above body-only matches from the same and other sources. The
+/// tier remains the categorical guarantee that exact matches precede body
+/// matches; within that order the landing lift orders the named tool's title
+/// page. Bounded like the other boosts: it only ever adds, and only to the
+/// one page per document that *is* the document's title.
+const LANDING_BOOST: f64 = 3.0;
+
+/// Additive lift for a section that is the command page a *different* source
+/// documents for a bare tool verb the query names (issue #173): `clippy` is
+/// its own source, but the `cargo clippy` command is documented under cargo,
+/// so "how do I run Clippy" must reach that page. The lift is cross-source
+/// only — a verb's own source is owned by the exact-match tier and the
+/// landing lift — and it only ever adds.
+const CROSS_SOURCE_COMMAND_BOOST: f64 = 6.0;
+
+/// Insert the *heading match forms* of `token` into `forms`: the lower-cased
+/// token itself, its hyphen-separated parts (a natural-language compound such
+/// as `edition-related` also names a heading about `edition`), and its
+/// simple-plural stem (`Components` and `component` name each other). The
+/// guards keep short words intact: parts need at least three characters, and
+/// a stem is only formed when the result would not be a two-letter remnant
+/// (`ss`-ending words are not English plurals).
+fn insert_heading_forms(token: &str, forms: &mut BTreeSet<String>) {
+    let lower = token.to_ascii_lowercase();
+    forms.insert(lower.clone());
+    if lower.contains('-') {
+        for part in lower.split('-') {
+            if part.len() >= 3 {
+                forms.insert(part.to_string());
+            }
+        }
+    }
+    if lower.len() > 4 && lower.ends_with('s') && !lower.ends_with("ss") {
+        forms.insert(lower[..lower.len() - 1].to_string());
+    }
+}
+
+/// The simple-plural `y` stem of a lower-cased token (issue #173): a word
+/// ending in `ies` is also indexed under its `y` form (`dependencies` ->
+/// `dependency`), so a query written in the singular still reaches the
+/// plural's sections. The guard mirrors [`insert_heading_forms`]' plural rule;
+/// short words (`ties`, `dies`) are left intact.
+fn simple_plural_stem(lower: &str) -> Option<String> {
+    if lower.len() > 4 && lower.ends_with("ies") {
+        Some(format!("{}y", &lower[..lower.len() - 3]))
+    } else {
+        None
+    }
+}
+
 /// A ranked match returned by [`SectionIndex::search`].
 ///
 /// It carries the **retrievable section identity** ([`SectionId`], AC1) plus
@@ -666,6 +741,29 @@ pub struct SectionIndex {
     n_docs: usize,
     avg_doc_len: f64,
     doc_lens: Vec<usize>,
+    /// Per-section *heading match forms* (issue #173): the lower-cased tokens
+    /// of the section's heading breadcrumb, each expanded through
+    /// [`insert_heading_forms`] (itself, hyphenated parts, simple-plural
+    /// stem). Indexed once at build so a query can ask, for any of its own
+    /// forms, which sections *name in a heading* — the field the plan §6
+    /// "boost headings … over body text" boost keys off.
+    heading_forms: Vec<BTreeSet<String>>,
+    /// Document frequency of each heading form: how many sections carry it in
+    /// a heading. A form shared by many sections (a chapter breadcrumb such as
+    /// the rustc `command-line` heading, or boilerplate such as `options`) is
+    /// not a signal that a section is *about* the term, so the heading boost
+    /// only applies to forms at or below [`HEADING_FORM_MAX_DF`].
+    heading_df: BTreeMap<String, usize>,
+    /// The guideline codes the corpus actually carries (issue #173): a
+    /// hyphenated query token that is not one of them (`edition-related`) is
+    /// not an exact code match, and its readable parts still name the query's
+    /// topic, so they contribute as plain terms.
+    known_codes: BTreeSet<String>,
+    /// Per bare tool verb, the doc indices of the command pages a *different*
+    /// source documents for it (issue #173: `clippy` names the `cargo clippy`
+    /// page under cargo). Computed once per build, so a query pays only the
+    /// per-verb lookup.
+    command_page_docs: BTreeMap<String, Vec<usize>>,
     k1: f64,
     b: f64,
 }
@@ -776,16 +874,31 @@ impl SectionIndex {
             doc_lens.push(df);
 
             // Collapse repeated tokens in this document to a term frequency,
-            // accumulating into the already-ordered `postings`.
-            let mut freqs: BTreeMap<&str, usize> = BTreeMap::new();
+            // accumulating into the already-ordered `postings`. Issue #173: the
+            // posting key is the *lower-cased* token, so a query's casing never
+            // decides whether a term matches (`Stable` and `stable` name the
+            // same term); the token itself keeps its case for the exact-match
+            // tiers, which compare structured fields verbatim.
+            let mut freqs: BTreeMap<String, usize> = BTreeMap::new();
+            // issue #173: the simple-plural aliases of this document's words
+            // (`dependencies` also indexes under `dependency`), merged into the
+            // frequencies below. The aliases never change `doc_lens`: they are
+            // a retrieval aid, not document content.
+            let mut aliases: BTreeMap<String, usize> = BTreeMap::new();
             for t in &tokens {
-                *freqs.entry(t.as_str()).or_insert(0) += 1;
+                let term = t.as_str().to_ascii_lowercase();
+                if let Token::Word(_) = t
+                    && let Some(stem) = simple_plural_stem(&term)
+                {
+                    *aliases.entry(stem).or_insert(0) += 1;
+                }
+                *freqs.entry(term).or_insert(0) += 1;
+            }
+            for (stem, tf) in aliases {
+                *freqs.entry(stem).or_insert(0) += tf;
             }
             for (term, tf) in freqs {
-                postings
-                    .entry(term.to_string())
-                    .or_default()
-                    .insert(doc, tf);
+                postings.entry(term).or_default().insert(doc, tf);
             }
         }
 
@@ -795,6 +908,62 @@ impl SectionIndex {
             total_tokens as f64 / n_docs as f64
         };
 
+        // issue #173: the per-section heading match forms behind the heading
+        // boost. Computed once per build (the "built once" property of issue
+        // #175 holds: a query pays only the per-form lookup, not a re-scan).
+        let heading_forms: Vec<BTreeSet<String>> = sections
+            .iter()
+            .map(|section| {
+                let mut forms = BTreeSet::new();
+                for heading in &section.heading_path {
+                    for token in tokenize(heading) {
+                        insert_heading_forms(token.as_str(), &mut forms);
+                    }
+                }
+                forms
+            })
+            .collect();
+        let mut heading_df: BTreeMap<String, usize> = BTreeMap::new();
+        for forms in &heading_forms {
+            for form in forms {
+                *heading_df.entry(form.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // issue #173: the guideline codes the corpus actually carries, so a
+        // hyphenated query token can be told apart from a real code: a code the
+        // corpus does not carry ("edition-related") is not an exact code
+        // match, and its readable parts still name the query's topic.
+        let mut known_codes: BTreeSet<String> = BTreeSet::new();
+        for section in sections {
+            for code in &section.guideline_codes {
+                known_codes.insert(code.clone());
+            }
+        }
+
+        // issue #173: the command pages a *different* source documents for each
+        // bare tool verb ("clippy" names the `cargo clippy` page under cargo),
+        // so a workflow query that names the tool by its verb reaches its
+        // command page even when the command lives under another source.
+        let mut command_page_docs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for verb in COMMAND_VERBS {
+            let docs: Vec<usize> = sections
+                .iter()
+                .enumerate()
+                .filter(|(_, section)| {
+                    section.source_id.as_str() != *verb
+                        && section
+                            .command_keys
+                            .iter()
+                            .any(|key| key.split_whitespace().any(|word| word == *verb))
+                })
+                .map(|(doc, _)| doc)
+                .collect();
+            if !docs.is_empty() {
+                command_page_docs.insert((*verb).to_string(), docs);
+            }
+        }
+
         SectionIndex {
             sections: sections.to_vec(),
             id_index,
@@ -802,6 +971,10 @@ impl SectionIndex {
             n_docs,
             avg_doc_len,
             doc_lens,
+            heading_forms,
+            heading_df,
+            known_codes,
+            command_page_docs,
             k1,
             b,
         }
@@ -863,24 +1036,54 @@ impl SectionIndex {
         // Sum BM25 over the distinct query terms. Deduplicating on the token
         // string (via the `BTreeMap` accumulator below) keeps scoring
         // deterministic and independent of a repeated query term's order.
+        // Issue #173: the posting key is lower-cased at build, so the query's
+        // casing never decides whether a term matches.
         let mut scored: BTreeMap<usize, f64> = BTreeMap::new();
         for token in &query_tokens {
-            let term = token.as_str();
-            let Some(posting) = self.postings.get(term) else {
-                continue; // term absent from the corpus: contributes nothing
-            };
-            let idf = self.idf(posting.len());
-            for (&doc, &tf) in posting {
-                let doc_len = self.doc_lens[doc];
-                let norm = self.k1 * (1.0 - self.b + self.b * (doc_len as f64 / self.avg_doc_len));
-                let contribution = idf * (tf as f64 * (self.k1 + 1.0)) / (tf as f64 + norm);
-                *scored.entry(doc).or_insert(0.0) += contribution;
+            let term = token.as_str().to_ascii_lowercase();
+            self.score_term(&term, &mut scored);
+            // issue #173: a hyphenated token the corpus does not carry as a
+            // guideline code ("edition-related") is not an exact code match;
+            // its readable parts ("edition", "related") still name the query's
+            // topic, so they contribute as plain terms when the corpus indexes
+            // them. The expansion is limited to two-part tokens — the
+            // characteristic shape of a natural-language hyphenated compound —
+            // so a nonsense hyphen run ("zzz-no-such-term-xyzzy") cannot fold
+            // stray fragments into the results and break the no-match contract.
+            if let Token::GuidelineCode(code) = token
+                && !self.known_codes.contains(code)
+                && code.split('-').count() == 2
+            {
+                for part in code.split('-') {
+                    let part = part.to_ascii_lowercase();
+                    if part.len() >= 3 && self.postings.contains_key(&part) {
+                        self.score_term(&part, &mut scored);
+                    }
+                }
+            }
+            // issue #173: a command phrase also names its individual words. The
+            // [033] merge folds a bare tool verb and the word after it into one
+            // phrase ("rustdoc configuration"), but the corpus may carry only
+            // the bare tool name ("rustdoc") — so when the corpus has no section
+            // with the full phrase, the phrase's words still describe the query's
+            // topic and contribute as plain terms, keeping the tool name
+            // retrievable instead of silently swallowed by the merge.
+            if let Token::Command(phrase) = token
+                && !self.postings.contains_key(&term)
+            {
+                for part in phrase.split(' ') {
+                    let part = part.to_ascii_lowercase();
+                    if !part.is_empty() && self.postings.contains_key(&part) {
+                        self.score_term(&part, &mut scored);
+                    }
+                }
             }
         }
 
         // Restrict to the requested source(s) *after* ranking, then apply the
         // exact-match boost and the tool affinity. The sort key is
-        // (tier desc, primary-code desc, score desc, section id asc):
+        // (tier desc, primary-code desc, title-landing desc, score desc,
+        // section id asc):
         //
         //   * `tier` is the categorical guarantee that an exact match precedes a
         //     body-only match — so a large lint catalog cannot crowd out a
@@ -892,20 +1095,65 @@ impl SectionIndex {
         //     is a separate sort key, not folded into the score, so a primary
         //     explanation always precedes an inherited one even when the
         //     inherited section scored higher on raw BM25;
-        //   * within a tier and primary/inherit status, the boosted `score`
-        //     refines the order; the tool affinity (below) is part of that
-        //     score, so a source the query *names* ranks ahead of a coincidental
-        //     match from another source when the named source genuinely has the
-        //     answer (issue #173: "where do I set rustfmt configuration options"
-        //     should surface the rustfmt *Configurations* section, not a dense
-        //     api-guidelines section that merely mentions the words);
+        //   * `title_landing` lifts the document *title* section whose heading
+        //     names a distinctive query form above the sections below it that
+        //     merely inherit the same breadcrumb (issue #173: prefer the
+        //     primary heading over descendants) — "how do I write documentation
+        //     tests" retrieves the *Documentation tests* title page, not only
+        //     its attribute subsections. Like `primary_code` it is a separate
+        //     sort key, not folded into the score, so the titled page always
+        //     precedes its own descendants for a query that names its topic;
+        //   * within a tier and primary/inherit/title status, the boosted
+        //     `score`
+        //     refines the order. Four additive components sit inside that
+        //     score (issue #173): the tool affinity (a source the query
+        //     *names*), the heading-match boost (a *distinctive* heading that
+        //     names a query term), the landing-page lift (the named tool's
+        //     title page), and the cross-source command lift (the command page
+        //     a different source documents for a bare tool verb) — so "where do
+        //     I set rustfmt configuration options" surfaces the rustfmt
+        //     *Configurations* section, not a dense api-guidelines section that
+        //     merely mentions the words;
         //   * `section id asc` is the total, deterministic tie-break (section
         //     ids are unique), preserving [034]'s deterministic total order.
         //
         // The ranking signal is computed over the whole corpus; the source
         // filter only decides which of the ranked hits are returned.
+        // The source ids a query explicitly *names* — a bare tool verb or the
+        // verb of a multi-word command phrase (issue #173 affinity).
         let named_sources = named_tool_sources(&query_tokens);
-        let mut ranked: Vec<(u8, bool, Hit)> = scored
+        // issue #173: the query's own *heading match forms* — each token
+        // expanded through [`insert_heading_forms`] (itself, hyphenated parts,
+        // simple-plural stem) — so a heading that *names* a query term in any
+        // of those forms lifts its section (plan §6 "boost headings … over
+        // body text"). The words of a [`Token::Command`] phrase are heading
+        // forms in their own right ("rustfmt configuration" also names a
+        // heading about `rustfmt`), so each word is expanded separately rather
+        // than the whole phrase being one opaque form.
+        let mut query_forms: BTreeSet<String> = BTreeSet::new();
+        for token in &query_tokens {
+            if let Token::Command(phrase) = token {
+                for word in phrase.split_whitespace() {
+                    insert_heading_forms(word, &mut query_forms);
+                }
+            } else {
+                insert_heading_forms(token.as_str(), &mut query_forms);
+            }
+        }
+        // issue #173: the command pages a *different* source documents for the
+        // query's bare tool verbs (see [`command_page_docs`]).
+        let mut cross_source_docs: BTreeSet<usize> = BTreeSet::new();
+        for token in &query_tokens {
+            if let Token::Word(w) = token {
+                let lower = w.to_ascii_lowercase();
+                if is_command_verb(&lower)
+                    && let Some(docs) = self.command_page_docs.get(&lower)
+                {
+                    cross_source_docs.extend(docs.iter().copied());
+                }
+            }
+        }
+        let mut ranked: Vec<(u8, bool, bool, Hit)> = scored
             .into_iter()
             .filter(|(doc, _)| filter.contains(self.sections[*doc].source_id.as_str()))
             .map(|(doc, bm25)| {
@@ -919,12 +1167,81 @@ impl SectionIndex {
                 } else {
                     0.0
                 };
+                // issue #173: the heading-match boost — additive, so it lifts a
+                // section whose heading names a query term above body-only
+                // matches without ever demoting one below a weaker match it did
+                // not lift. Only *distinctive* heading forms lift: a form shared
+                // by more than [`HEADING_FORM_MAX_DF`] sections is a chapter
+                // breadcrumb or boilerplate, not a topic signal.
+                let heading_boost = if self.heading_forms[doc].iter().any(|form| {
+                    query_forms.contains(form)
+                        && self
+                            .heading_df
+                            .get(form)
+                            .is_some_and(|&df| df <= HEADING_FORM_MAX_DF)
+                }) {
+                    HEADING_MATCH_BOOST
+                } else {
+                    0.0
+                };
+                // issue #173: the landing-page lift for a named tool source (see
+                // [`LANDING_BOOST`]) — the exact-match tier does not gate it:
+                // the tier already orders exact matches first, and a bare tool
+                // verb may carry the command tier while the named tool's landing
+                // page is still the answer to "what options does rustc accept".
+                let landing_boost = if named_sources.contains(section.source_id.as_str())
+                    && section.heading_path.len() == 1
+                {
+                    LANDING_BOOST
+                } else {
+                    0.0
+                };
+                // issue #173: the cross-source command lift — a bare tool verb
+                // also names the command page a *different* source documents
+                // for it (see [`CROSS_SOURCE_COMMAND_BOOST`]).
+                let cross_boost = if cross_source_docs.contains(&doc) {
+                    CROSS_SOURCE_COMMAND_BOOST
+                } else {
+                    0.0
+                };
+                // issue #173: the title-match landing lift — for a one-element
+                // heading path the section's heading forms *are* its title's
+                // forms, so this is true when the document is titled with a
+                // distinctive form the query names: the titled page answers a
+                // query that names its topic, above the sections that merely
+                // inherit the breadcrumb. It only reorders already-retrieved
+                // sections (the `scored` set); it never retrieves a section the
+                // query has no term for.
+                //
+                // The lift is *categorical*, so it demands a more distinctive
+                // title signal than the additive heading boost: a matched form
+                // of four characters or fewer (`type`, `code`, `name`, `test`)
+                // is a short generic word that does not justify reordering a
+                // document's title page for a query that merely contains it,
+                // while the longer topic words (`rustfmt`, `documentation`,
+                // `component`) do. Both the length and the document-frequency
+                // guards apply to the same matched form.
+                let title_landing = section.heading_path.len() == 1
+                    && self.heading_forms[doc].iter().any(|form| {
+                        form.len() >= 5
+                            && query_forms.contains(form)
+                            && self
+                                .heading_df
+                                .get(form)
+                                .is_some_and(|&df| df <= HEADING_FORM_MAX_DF)
+                    });
                 (
                     tier,
                     primary_code_match(section, &codes),
+                    title_landing,
                     Hit {
                         section_id: section.id.clone(),
-                        score: bm25 + boost + affinity,
+                        score: bm25
+                            + boost
+                            + affinity
+                            + landing_boost
+                            + heading_boost
+                            + cross_boost,
                     },
                 )
             })
@@ -932,14 +1249,15 @@ impl SectionIndex {
         ranked.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| {
-                    b.2.score
-                        .partial_cmp(&a.2.score)
+                    b.3.score
+                        .partial_cmp(&a.3.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| a.2.section_id.as_str().cmp(b.2.section_id.as_str()))
+                .then_with(|| a.3.section_id.as_str().cmp(b.3.section_id.as_str()))
         });
-        ranked.into_iter().map(|(_, _, hit)| hit).collect()
+        ranked.into_iter().map(|(_, _, _, hit)| hit).collect()
     }
 
     /// Resolve a server-issued [`SectionId`] to the full [`Section`] it names,
@@ -1021,6 +1339,23 @@ impl SectionIndex {
             hits,
             limit,
             next_steps,
+        }
+    }
+
+    /// Add `term`'s BM25 contributions to `scored` (issue #173: extracted from
+    /// [`search_in`](Self::search_in) so the lower-cased query term and its
+    /// alias parts share one scoring path). A term absent from the corpus
+    /// contributes nothing.
+    fn score_term(&self, term: &str, scored: &mut BTreeMap<usize, f64>) {
+        let Some(posting) = self.postings.get(term) else {
+            return; // term absent from the corpus: contributes nothing
+        };
+        let idf = self.idf(posting.len());
+        for (&doc, &tf) in posting {
+            let doc_len = self.doc_lens[doc];
+            let norm = self.k1 * (1.0 - self.b + self.b * (doc_len as f64 / self.avg_doc_len));
+            let contribution = idf * (tf as f64 * (self.k1 + 1.0)) / (tf as f64 + norm);
+            *scored.entry(doc).or_insert(0.0) += contribution;
         }
     }
 

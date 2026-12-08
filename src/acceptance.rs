@@ -154,6 +154,20 @@ pub struct CaseOutcome {
     pub query: String,
     /// The source the query primarily targets, as a registry id.
     pub expected_source: String,
+    /// The **shipped-corpus section identities** that legitimately answer the
+    /// query, independently reviewed (issue #173). Empty when no section of
+    /// the shipped corpus legitimately answers the query — a recorded content
+    /// gap, reported by name and never counted as a pass.
+    pub expected_sections: Vec<String>,
+    /// Whether some top-5 hit is one of [`expected_sections`](Self::
+    /// expected_sections) — section-identity recall, the measure issue #173
+    /// gates on. `false` for content-gap cases, which have no labels.
+    pub top5_section_match: bool,
+    /// Whether this case is a recorded **content gap**: the independently
+    /// reviewed labels found no section of the shipped corpus that legitimately
+    /// answers the query. Gaps are reported by name and excluded from the
+    /// section-recall denominator; they are never counted as passes.
+    pub section_gap: bool,
     /// Whether the case produced a measurement at all — criterion 5: a
     /// skipped/unmeasured case must never count as a complete result.
     pub measured: bool,
@@ -281,12 +295,28 @@ fn measure_case(index: &SectionIndex, case: &EvalCase) -> CaseOutcome {
         exact_match,
         query: case.query.to_string(),
         expected_source: case.source.id().to_string(),
+        expected_sections: case
+            .shipped_sections
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        top5_section_match: top5_section_match(case, &hits),
+        section_gap: case.shipped_sections.is_empty(),
         measured: true,
         top1: top1_id,
         top5_in_expected_source: top5_relevant,
         canonical_first,
         error: None,
     }
+}
+
+/// Whether some top-5 hit is one of the case's independently reviewed shipped
+/// section identities (issue #173's section-level recall). A content-gap case
+/// has no labels, so it never matches.
+fn top5_section_match(case: &EvalCase, hits: &[crate::search::Hit]) -> bool {
+    hits.iter()
+        .take(5)
+        .any(|hit| case.shipped_sections.contains(&hit.section_id.as_str()))
 }
 
 /// Whether the top-1 section (if any) carries the literal token the query names,
@@ -380,7 +410,9 @@ fn named_command_sources(query: &str) -> impl Iterator<Item = String> {
 
 impl AcceptanceReport {
     /// The count of cases with a top-5 hit in the expected source, over the
-    /// total cases measured — the top-5 recall numerator/denominator.
+    /// total cases measured — the source-level top-5 recall numerator/
+    /// denominator. Issue #173 measures section identity instead; this stays as
+    /// supporting evidence.
     pub fn top5_recall(&self) -> (usize, usize) {
         let pass = self
             .cases
@@ -388,6 +420,41 @@ impl AcceptanceReport {
             .filter(|c| c.top5_in_expected_source)
             .count();
         (pass, self.cases.len())
+    }
+
+    /// The section-identity top-5 recall numerator/denominator (issue #173): a
+    /// case passes when some top-5 hit is one of its independently reviewed
+    /// shipped section identities. Content-gap cases (no legitimate section in
+    /// the shipped corpus) are **excluded from both sides** and listed by
+    /// name via [`section_gaps`](Self::section_gaps) — they are recorded, never
+    /// counted as passes.
+    pub fn section_recall(&self) -> (usize, usize) {
+        let labeled: Vec<&CaseOutcome> = self.cases.iter().filter(|c| !c.section_gap).collect();
+        let pass = labeled.iter().filter(|c| c.top5_section_match).count();
+        (pass, labeled.len())
+    }
+
+    /// The section-identity top-5 recall as a percentage (0–100), rounded to
+    /// one decimal.
+    pub fn section_recall_pct(&self) -> f64 {
+        pct(self.section_recall())
+    }
+
+    /// The labeled cases whose top-5 missed every independently reviewed
+    /// section identity — the section-level misses, returned so the gap is
+    /// visible, not hidden.
+    pub fn section_misses(&self) -> Vec<&CaseOutcome> {
+        self.cases
+            .iter()
+            .filter(|c| !c.section_gap && !c.top5_section_match)
+            .collect()
+    }
+
+    /// The recorded **content-gap** cases — no section of the shipped corpus
+    /// legitimately answers the query. Reported by name; never counted as a
+    /// pass in any metric.
+    pub fn section_gaps(&self) -> Vec<&CaseOutcome> {
+        self.cases.iter().filter(|c| c.section_gap).collect()
     }
 
     /// The count of exact-match cases whose top-1 carries the canonical token,
@@ -462,11 +529,28 @@ impl AcceptanceReport {
             self.top5_recall_pct(),
             (90.0 - self.top5_recall_pct()).round() * 10.0 / 10.0
         ));
+        let (section_pass, section_total) = self.section_recall();
+        out.push_str(&format!(
+            "  section top-5 : {}/{} ({}%; issue #173 gate ≥90%, gap {}pp)\n",
+            section_pass,
+            section_total,
+            self.section_recall_pct(),
+            (90.0 - self.section_recall_pct()).round() * 10.0 / 10.0
+        ));
+        out.push_str(&format!(
+            "  content gaps  : {} case(s) with no legitimate shipped section{}\n",
+            self.section_gaps().len(),
+            self.section_gaps()
+                .iter()
+                .map(|c| format!(" {}", c.id))
+                .collect::<String>()
+        ));
         out.push_str(&format!(
             "  canonical first: {}/{} exact-match cases\n",
             canonical_pass, canonical_total
         ));
         out.push_str(&format!("  all measured: {}\n", self.all_measured()));
+        append_misses(&mut out, "section top-5 misses", &self.section_misses());
         append_misses(&mut out, "top-5 misses", &self.top5_misses());
         append_misses(&mut out, "canonical-first misses", &self.canonical_misses());
         out
