@@ -50,6 +50,13 @@
 //! ([`RankTarget`]) — *first* for a canonical exact-match case, *top five*
 //! otherwise (`plan.md` §11: "first place for every exact … case"; the labeled
 //! section "in the top five" for the rest).
+//!
+//! Since issue [#173], each case also carries [`shipped_sections`](EvalCase::
+//! shipped_sections): the section identities of the **shipped corpus** that
+//! legitimately answer the query, reviewed by reading the shipped content
+//! rather than by looking at what the ranking returns. These labels are
+//! deliberately independent of the ranking implementation — they are the
+//! measure the acceptance gate uses, not an artifact of it.
 use crate::registry::SourceCollection;
 
 // ---------------------------------------------------------------------------
@@ -166,6 +173,22 @@ pub struct EvalCase {
     /// `CORPUS` that constructs it.
     #[allow(dead_code)]
     pub rank_target: RankTarget,
+    /// The **shipped-corpus section identities** that legitimately answer the
+    /// query, reviewed independently of the ranking implementation (issue
+    /// [#173]).
+    ///
+    /// [`expected_labels`](Self::expected_labels) label the *synthetic eval
+    /// corpus* the `#[cfg(test)]` harness builds from the case itself; this
+    /// field labels the *shipped snapshot* the acceptance harness
+    /// ([`crate::acceptance`]) actually searches. An empty slice means no
+    /// section of the shipped corpus legitimately answers the query — a
+    /// recorded content gap, reported by name and never counted as a pass.
+    ///
+    /// Constructed by the production [`CORPUS`] and read by the acceptance
+    /// harness; kept with a narrow allow rather than `#[cfg(test)]`, which
+    /// would break the production `CORPUS` that constructs it.
+    #[allow(dead_code)]
+    pub shipped_sections: &'static [&'static str],
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +212,9 @@ pub const CORPUS: &[EvalCase] = &[
         query: "C-CONV",
         expected_labels: &["guidelines/C-CONV"],
         rank_target: RankTarget::First,
+        shipped_sections: &[
+            "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv",
+        ],
     },
     EvalCase {
         id: "E-002",
@@ -197,6 +223,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "which trait should I implement to convert a value to another type?",
         expected_labels: &["guidelines/conversions"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv",
+            "api-guidelines/interoperability#conversions-use-the-standard-traits-from-asref-asmut-c-conv-traits",
+        ],
     },
     EvalCase {
         id: "E-003",
@@ -205,6 +235,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "when should I provide Into instead of From?",
         expected_labels: &["guidelines/conversions"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv",
+            "api-guidelines/interoperability#conversions-use-the-standard-traits-from-asref-asmut-c-conv-traits",
+        ],
     },
     EvalCase {
         id: "E-004",
@@ -213,6 +247,9 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how should a library expose its error types to consumers?",
         expected_labels: &["guidelines/error-types"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "api-guidelines/interoperability#error-types-are-meaningful-and-well-behaved-c-good-err",
+        ],
     },
     EvalCase {
         id: "E-005",
@@ -221,6 +258,9 @@ pub const CORPUS: &[EvalCase] = &[
         query: "which standard traits are idiomatic to implement on a type?",
         expected_labels: &["guidelines/standard-traits"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "api-guidelines/interoperability#types-eagerly-implement-common-traits-c-common-traits",
+        ],
     },
     // --- style-guide (5): five ordinary agent queries
     EvalCase {
@@ -230,6 +270,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "does Rust use tabs or spaces for indentation?",
         expected_labels: &["style/indentation"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustfmt/Configurations.md#hard-tabs"],
     },
     EvalCase {
         id: "E-007",
@@ -238,6 +279,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how should Rust functions and types be named?",
         expected_labels: &["style/naming"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["style-guide/advice#names"],
     },
     EvalCase {
         id: "E-008",
@@ -246,6 +288,15 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what documentation comment style is conventional in Rust?",
         expected_labels: &["style/comments"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F2): no section of the
+        // shipped corpus addresses documentation *comment style*. Verified
+        // against the shipped snapshot: zero style-guide sections mention doc
+        // comments (`///`, `//!`, "doc comment", "documentation comment"), and
+        // the api-guidelines `documentation` sections (C-CRATE-DOC, C-EXAMPLE,
+        // C-HIDDEN, …) prescribe doc *content* practice, not comment style.
+        // The exclusion stands on that evidence; the query's comment-style half
+        // is genuinely unanswered by the shipped corpus.
+        shipped_sections: &[],
     },
     EvalCase {
         id: "E-009",
@@ -254,6 +305,12 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how should use imports be organized and grouped?",
         expected_labels: &["style/imports"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "style-guide/items#ordering-of-imports",
+            "style-guide/items#large-list-imports",
+            "style-guide/items#nested-imports",
+            "style-guide/items#mergingun-merging-imports",
+        ],
     },
     EvalCase {
         id: "E-010",
@@ -262,6 +319,18 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what field and module declaration ordering does the style guide recommend?",
         expected_labels: &["style/ordering"],
         rank_target: RankTarget::Top5,
+        // Label adjudication (review round 1, R1-F1): the query is compound.
+        // Its *field*-ordering half is a genuine content gap (zero shipped
+        // sections pair "field" with ordering), but its *module-declaration*
+        // half is answered: `style-guide/items#items` explicitly prescribes it
+        // ("use statements, and module declarations … must come before other
+        // items. Put imports before module declarations."). A labeled relevant
+        // section EXISTS in the shipped corpus, so this is a recall case, not a
+        // content gap — the earlier empty label was an illegitimate exclusion
+        // that inflated the gate denominator. Reclassified per the review's
+        // evidence; the ranking fix (plural stems in the posting index) is what
+        // now retrieves the labeled section for this query.
+        shipped_sections: &["style-guide/items#items"],
     },
     // --- cargo (9): six canonical command-name cases, two workflow queries,
     //     one ordinary query
@@ -272,6 +341,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo build",
         expected_labels: &["commands/cargo-build"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-build#cargo-build1"],
     },
     EvalCase {
         id: "E-012",
@@ -280,6 +350,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo test",
         expected_labels: &["commands/cargo-test"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-test#cargo-test1"],
     },
     EvalCase {
         id: "E-013",
@@ -288,6 +359,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo check",
         expected_labels: &["commands/cargo-check"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-check#cargo-check1"],
     },
     EvalCase {
         id: "E-014",
@@ -296,6 +368,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo fmt",
         expected_labels: &["commands/cargo-fmt"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-fmt#cargo-fmt1"],
     },
     // `cargo clippy` must retrieve *usage guidance* rather than only the
     // individual lint examples the catalog would otherwise crowd it under
@@ -307,6 +380,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo clippy",
         expected_labels: &["commands/cargo-clippy"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-clippy#cargo-clippy1"],
     },
     EvalCase {
         id: "E-016",
@@ -315,6 +389,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "cargo doc",
         expected_labels: &["commands/cargo-doc"],
         rank_target: RankTarget::First,
+        shipped_sections: &["cargo/commands%2Fcargo-doc#cargo-doc1"],
     },
     EvalCase {
         id: "E-017",
@@ -323,6 +398,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I add a new dependency to my project?",
         expected_labels: &["commands/cargo-add"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-add#cargo-add1",
+            "cargo/commands%2Fcargo-add#description",
+        ],
     },
     EvalCase {
         id: "E-018",
@@ -331,6 +410,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I run the current binary from Cargo?",
         expected_labels: &["commands/cargo-run"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-run#cargo-run1",
+            "cargo/commands%2Fcargo-run#description",
+        ],
     },
     EvalCase {
         id: "E-019",
@@ -339,6 +422,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do Cargo features select dependencies?",
         expected_labels: &["reference/features"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-tree#feature-unification",
+            "cargo/commands%2Fcargo-tree#feature-selection",
+            "cargo/reference%2Fworkspaces#the-dependencies-table",
+        ],
     },
     // --- rustc (5): one canonical command-name case, one workflow, three ordinary
     EvalCase {
@@ -348,6 +436,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "rustc",
         expected_labels: &["rustc/options"],
         rank_target: RankTarget::First,
+        shipped_sections: &["rustc/command-line-arguments#command-line-arguments"],
     },
     EvalCase {
         id: "E-021",
@@ -356,6 +445,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what compiler options does rustc accept?",
         expected_labels: &["rustc/options"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustc/command-line-arguments#command-line-arguments"],
     },
     EvalCase {
         id: "E-022",
@@ -364,6 +454,13 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I enable or configure compiler lints?",
         expected_labels: &["rustc/lints"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustc/command-line-arguments#-w-set-lint-warnings",
+            "rustc/command-line-arguments#--force-warn-force-a-lint-to-warn",
+            "rustc/command-line-arguments#-a-set-lint-allowed",
+            "rustc/command-line-arguments#-d-set-lint-denied",
+            "rustc/command-line-arguments#-f-set-lint-forbidden",
+        ],
     },
     EvalCase {
         id: "E-023",
@@ -372,6 +469,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I target a different platform when compiling with rustc?",
         expected_labels: &["rustc/targets"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustc/command-line-arguments#--target-select-a-target-tuple-to-build"],
     },
     EvalCase {
         id: "E-024",
@@ -380,6 +478,12 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how should I interpret the diagnostics that rustc reports?",
         expected_labels: &["rustc/diagnostics"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustc/command-line-arguments#--explain-provide-a-detailed-explanation-of-an-error-message",
+            "rustc/command-line-arguments#--error-format-control-how-errors-are-produced",
+            "rustc/command-line-arguments#--diagnostic-width-specify-the-terminal-width-for-diagnostics",
+            "rustc/command-line-arguments#--json-configure-json-messages-printed-by-the-compiler",
+        ],
     },
     // --- rustup (5): three workflow queries, two ordinary
     EvalCase {
@@ -389,6 +493,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I install Rust with rustup?",
         expected_labels: &["rustup/installation"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustup/installation%2Findex#installation",
+            "rustup/installation%2Findex#choosing-where-to-install",
+            "rustup/installation%2Findex#installing-nightly",
+        ],
     },
     EvalCase {
         id: "E-026",
@@ -397,6 +506,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I list or switch between toolchains?",
         expected_labels: &["rustup/toolchains"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustup/concepts%2Ftoolchains#toolchains",
+            "rustup/concepts%2Ftoolchains#toolchain-specification",
+            "rustup/concepts%2Ftoolchains#custom-toolchains",
+        ],
     },
     EvalCase {
         id: "E-027",
@@ -405,6 +519,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I set a per-directory toolchain override?",
         expected_labels: &["rustup/overrides"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustup/overrides#directory-overrides",
+            "rustup/overrides#overrides",
+            "rustup/overrides#toolchain-override-shorthand",
+        ],
     },
     EvalCase {
         id: "E-028",
@@ -413,6 +532,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I add or remove a component such as clippy or rustfmt?",
         expected_labels: &["rustup/components"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustup/concepts%2Fcomponents#components",
+            "rustup/concepts%2Fcomponents#component-availability",
+        ],
     },
     EvalCase {
         id: "E-029",
@@ -421,6 +544,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I add a new target for cross-compilation?",
         expected_labels: &["rustup/targets"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustup/cross-compilation#cross-compilation"],
     },
     // --- rustfmt (5): two workflow queries, three ordinary
     EvalCase {
@@ -430,6 +554,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I format my project with cargo fmt?",
         expected_labels: &["rustfmt/usage"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-fmt#cargo-fmt1",
+            "cargo/commands%2Fcargo-fmt#description",
+            "rustfmt/README.md#running",
+        ],
     },
     EvalCase {
         id: "E-031",
@@ -438,6 +567,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I run the formatter in check mode without writing?",
         expected_labels: &["rustfmt/check"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustfmt/README.md#verifying-code-is-formatted",
+            "rustfmt/README.md#checking-style-on-a-ci-server",
+        ],
     },
     EvalCase {
         id: "E-032",
@@ -446,6 +579,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "where do I set rustfmt configuration options?",
         expected_labels: &["rustfmt/configuration"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustfmt/Configurations.md#configuring-rustfmt",
+            "rustfmt/README.md#configuring-rustfmt",
+        ],
     },
     EvalCase {
         id: "E-033",
@@ -454,6 +591,12 @@ pub const CORPUS: &[EvalCase] = &[
         query: "which edition-related formatting settings are available?",
         expected_labels: &["rustfmt/editions"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustfmt/Configurations.md#edition",
+            "rustfmt/Configurations.md#style-edition",
+            "rustfmt/README.md#rusts-editions",
+            "rustfmt/README.md#style-editions",
+        ],
     },
     EvalCase {
         id: "E-034",
@@ -462,6 +605,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "are rustfmt options stable across toolchain versions?",
         expected_labels: &["rustfmt/stability"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustfmt/README.md#on-the-stable-toolchain",
+            "rustfmt/README.md#on-the-nightly-toolchain",
+        ],
     },
     // --- clippy (6): two canonical lint-id cases, one workflow, three ordinary
     EvalCase {
@@ -471,6 +618,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "clippy::unwrap_used",
         expected_labels: &["lints/unwrap_used"],
         rank_target: RankTarget::First,
+        shipped_sections: &["clippy/clippy-catalog#unwrap_used"],
     },
     EvalCase {
         id: "E-036",
@@ -479,6 +627,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "clippy::clone_on_copy",
         expected_labels: &["lints/clone_on_copy"],
         rank_target: RankTarget::First,
+        shipped_sections: &["clippy/clippy-catalog#clone_on_copy"],
     },
     EvalCase {
         id: "E-037",
@@ -487,6 +636,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I run Clippy and see the lints it reports?",
         expected_labels: &["clippy/usage"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-clippy#cargo-clippy1",
+            "cargo/commands%2Fcargo-clippy#description",
+        ],
     },
     EvalCase {
         id: "E-038",
@@ -495,6 +648,13 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I configure Clippy lint levels like allow and deny?",
         expected_labels: &["clippy/configuration"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustc/command-line-arguments#-a-set-lint-allowed",
+            "rustc/command-line-arguments#-d-set-lint-denied",
+            "rustc/command-line-arguments#-f-set-lint-forbidden",
+            "rustc/command-line-arguments#-w-set-lint-warnings",
+            "rustc/command-line-arguments#--force-warn-force-a-lint-to-warn",
+        ],
     },
     EvalCase {
         id: "E-039",
@@ -503,6 +663,11 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what are the Clippy lint groups such as correctness and style?",
         expected_labels: &["clippy/lint-groups"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F3): legitimate. A
+        // regex over all 910 shipped section bodies finds zero mentions of
+        // "lint group" or a `correctness` group — the shipped clippy catalog
+        // carries 11 lint sections only. Recorded as a gap, never a pass.
+        shipped_sections: &[],
     },
     EvalCase {
         id: "E-040",
@@ -511,6 +676,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I install Clippy?",
         expected_labels: &["clippy/installation"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustup/concepts%2Fcomponents#components",
+            "rustup/concepts%2Fcomponents#component-availability",
+        ],
     },
     // --- rustdoc (5): two workflow queries, three ordinary
     EvalCase {
@@ -520,6 +689,10 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I generate documentation with cargo doc?",
         expected_labels: &["rustdoc/build"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "cargo/commands%2Fcargo-doc#cargo-doc1",
+            "cargo/commands%2Fcargo-doc#description",
+        ],
     },
     EvalCase {
         id: "E-042",
@@ -528,6 +701,9 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do I write documentation tests, also called doctests?",
         expected_labels: &["rustdoc/testing"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &[
+            "rustdoc/write-documentation%2Fdocumentation-tests#documentation-tests",
+        ],
     },
     EvalCase {
         id: "E-043",
@@ -536,6 +712,12 @@ pub const CORPUS: &[EvalCase] = &[
         query: "how do intra-documentation links work?",
         expected_labels: &["rustdoc/links"],
         rank_target: RankTarget::Top5,
+        // Content-gap adjudication (review round 1, R1-F3): legitimate. The
+        // only rustdoc sources shipped are command-line-arguments and
+        // write-documentation/documentation-tests; a regex over all 910 shipped
+        // section bodies finds zero "intra-doc"/"intra doc" mentions. Recorded
+        // as a gap, never a pass.
+        shipped_sections: &[],
     },
     EvalCase {
         id: "E-044",
@@ -544,6 +726,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "what rustdoc configuration options exist?",
         expected_labels: &["rustdoc/configuration"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustdoc/command-line-arguments#command-line-arguments"],
     },
     EvalCase {
         id: "E-045",
@@ -552,6 +735,7 @@ pub const CORPUS: &[EvalCase] = &[
         query: "which rustdoc command-line options are documented?",
         expected_labels: &["rustdoc/options"],
         rank_target: RankTarget::Top5,
+        shipped_sections: &["rustdoc/command-line-arguments#command-line-arguments"],
     },
 ];
 
@@ -902,6 +1086,7 @@ mod tests {
             query: "cargo build",
             expected_labels: &["commands/cargo-build"],
             rank_target: RankTarget::First,
+            shipped_sections: &[],
         };
         let ordinary = EvalCase {
             id: "E-100",
@@ -910,6 +1095,7 @@ mod tests {
             query: "how do I select features?",
             expected_labels: &["reference/features"],
             rank_target: RankTarget::Top5,
+            shipped_sections: &[],
         };
         assert!(canonical.kind.is_canonical());
         assert!(canonical.kind.is_command_workflow());

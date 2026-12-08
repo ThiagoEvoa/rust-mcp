@@ -10,27 +10,35 @@
 //!
 //! ## What is measured
 //!
-//! * **Top-5 recall** — for every case, does some top-5 result belong to the
-//!   source the query targets? (`crate::acceptance::AcceptanceReport::top5_recall`)
+//! * **Section-identity top-5 recall** (issue #173's gate) — for every labeled
+//!   case, does some top-5 result carry one of the *independently reviewed
+//!   section identities* of the shipped corpus that legitimately answer the
+//!   query? (`crate::acceptance::AcceptanceReport::section_recall`) Section
+//!   identity, not source membership: the measure is the section the query
+//!   retrieves, reviewed by reading the shipped content rather than by looking
+//!   at what the ranking returns.
 //! * **Canonical first** — for every exact-match case (a guideline code, command
 //!   name, or lint id), does the top-1 hit carry the *genuine token* in the
 //!   section's structured field? (`::canonical_first`)
+//! * **Source-level top-5 recall** — supporting evidence: does some top-5
+//!   result belong to the source the query targets (or, under issue #173's
+//!   cross-source rule, the home of a command the query names)?
+//!   (`::top5_recall`) Emitted, never gated: source membership is not the
+//!   target.
+//! * **Content gaps** — cases with no legitimate section in the shipped corpus
+//!   are recorded and reported by name, never counted as passes.
 //! * **Completeness** — every case produces a measurement; a skipped or unmeasured
 //!   case never counts as a complete result (criterion 5).
 //!
 //! ## A meaningful quality gate, not a pinned baseline
 //!
-//! The shipped corpus now *clears* the plan's 90% top-5 top-5 recall target
-//! (see the emitted report and `docs/ACCEPTANCE.md`): the ranking changes of
-//! issue #173 — primary-guideline-explanation ranking and the cross-source
-//! relevance rule — lifted the measurement from the 76% baseline to 91%. This
-//! test therefore asserts the gate is **met**: it pins the current measured
-//! baseline as a regression guard *and* asserts `top-5 recall ≥ 90%` and
-//! `canonical-first == 100%`, so a future regression drops the build rather than
-//! masquerading as a pass. The remaining misses (the corpus's genuine content
-//! gaps and ranking limitations) are named in the emitted report, not hidden —
-//! honesty lives in *what is reported*, and the gate lives in *what is
-//! asserted*.
+//! This test asserts the **gate**: section-identity top-5 recall ≥ 90% over the
+//! labeled cases, plus canonical-first 100%. It deliberately does **not** pin a
+//! specific measured score — any honest measurement that meets the target
+//! passes, and a regression drops the build rather than masquerading as a
+//! pass. The remaining misses and the recorded content gaps are named in the
+//! emitted report, not hidden — honesty lives in *what is reported*, and the
+//! gate lives in *what is asserted*.
 //!
 //! ## Two seams
 //!
@@ -72,10 +80,12 @@ const SHIPPED_SECTION_COUNT: usize = 910;
 // ---------------------------------------------------------------------------
 
 /// The genuine 45-case eval dataset is measured over the *shipped* corpus and
-/// the plan's §11 quality gate is asserted (issue #173): top-5 recall ≥ 90% and
-/// canonical-first 100%. The current measured baseline is pinned as a regression
-/// guard, and the full report (including the remaining honest misses) is emitted
-/// so a regression drops the build rather than masquerading as a pass.
+/// the quality gate is asserted (issue #173): section-identity top-5 recall
+/// ≥ 90% over the labeled cases, and canonical-first 100%. The gate is a
+/// threshold, not a pinned score, so any honest measurement that meets the
+/// target passes; the full report (including the remaining honest misses and
+/// the recorded content gaps) is emitted so a regression drops the build rather
+/// than masquerading as a pass.
 #[test]
 fn acceptance_recall_meets_quality_target() {
     let manifest = rust_docs_mcp::bundled::manifest();
@@ -118,22 +128,41 @@ fn acceptance_recall_meets_quality_target() {
             .join("\n")
     );
 
-    // The plan's §11 quality gate: top-5 recall ≥ 90%. The current measured
-    // baseline is pinned so a regression is a visible, deliberate re-pin, and the
-    // gate is asserted so the build fails if recall ever drops below 90%.
-    let (recall_pass, recall_total) = report.top5_recall();
-    assert_eq!(
-        (recall_pass, recall_total),
-        (41, 45),
-        "the measured top-5 recall baseline is 41/45; re-pin this if the corpus \
-         is intentionally changed, and record the new number in docs/ACCEPTANCE.md"
-    );
-    // The gate is asserted so the build fails if recall ever drops below 90%;
-    // a passing measurement is the goal, not a pinned gap.
+    // Source-level top-5 recall is emitted as supporting evidence only. Issue
+    // #173 measures *section identity*, not source membership, so this number
+    // is never the target — the section-level gate below is.
+    let (source_pass, source_total) = report.top5_recall();
+    let _ = (source_pass, source_total);
+
+    // Issue #173's gate: section-identity top-5 recall ≥ 90% over the labeled
+    // cases. A threshold, not a pinned score: any honest measurement that meets
+    // the target passes, and a regression drops the build rather than
+    // masquerading as a pass. The recorded content gaps (cases with no
+    // legitimate section in the shipped corpus) are excluded from the
+    // denominator and named in the report — never counted as passes.
+    let (section_pass, section_total) = report.section_recall();
     assert!(
-        report.top5_recall_pct() >= 90.0,
-        "top-5 recall ({:.1}%) has dropped below the plan's 90% target — the \n         quality gate of issue #173 is no longer met; fix the ranking or the \n         corpus rather than lowering the gate",
-        report.top5_recall_pct()
+        section_total > 0,
+        "the section-level measurement must have labeled cases"
+    );
+    assert!(
+        report.section_recall_pct() >= 90.0,
+        "section-identity top-5 recall ({section_pass}/{section_total} = {:.1}%) \
+         has dropped below issue #173's 90% target; fix the ranking or the corpus \
+         rather than lowering the gate — misses:\n{}\ncontent gaps: {}",
+        report.section_recall_pct(),
+        report
+            .section_misses()
+            .iter()
+            .map(|c| format!("  - {} ({})", c.id, c.query))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        report
+            .section_gaps()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 }
 
@@ -353,13 +382,13 @@ fn fresh_data_dir() -> std::path::PathBuf {
     ))
 }
 
-/// A sample of eval queries spanning every source, including several of the
-/// top-5 *misses* (the natural-language queries the index ranks cross-source).
-/// The point is not that each hits its expected source — the index-level test
-/// records which miss — but that the *server path* returns non-empty hits for
-/// all of them, reconciling the audit's "zero hits" concern with the index
-/// level.
-const SERVER_PATH_QUERIES: [&str; 10] = [
+/// A sample of eval queries spanning every source, including the previously
+/// failing natural-language queries: the section-level top-5 misses and the
+/// edition-related compound that #173's ranking fix retrieves. The point is
+/// not that each hits its expected source — the index-level test records which
+/// miss — but that the *server path* returns non-empty hits for all of them,
+/// reconciling the audit's "zero hits" concern with the index level.
+const SERVER_PATH_QUERIES: [&str; 13] = [
     "C-CONV",
     "cargo build",
     "clippy::unwrap_used",
@@ -370,6 +399,9 @@ const SERVER_PATH_QUERIES: [&str; 10] = [
     "how should Rust functions and types be named?",
     "how do I generate documentation with cargo doc?",
     "are rustfmt options stable across toolchain versions?",
+    "which edition-related formatting settings are available?",
+    "how do I add or remove a component such as clippy or rustfmt?",
+    "how do I install Clippy?",
 ];
 
 /// The `search_docs` *server path* over the built binary returns non-empty hits
