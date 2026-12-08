@@ -65,6 +65,7 @@ Before editing, identify the acceptance criteria, affected behavior, dependency 
 - Make ownership, side effects, async cancellation, and shutdown explicit. Avoid unnecessary cloning, blocking async handlers, speculative generics, and unjustified unsafe code.
 - Preserve original source wording, examples, links, and qualifications. Keep maintainer-authored retrieval hints and command effect notes separate from upstream documentation.
 - Before this MCP is usable, consult the official sources linked in the plan directly. After it is usable, exercise its retrieval tools during relevant work and check local tool versions when documentation compatibility is uncertain.
+- Link each issue-bearing PR to its implementing issue with a GitHub closing keyword: include a `Closes #<issue>` line for the issue the PR implements, so GitHub links the issue and closes it when the PR merges into the default branch. The `.github/PULL_REQUEST_TEMPLATE.md` template prompts for this line when the PR is created in the web UI; PRs created through the API or `gh` carry the body you supply, so include the line there as well. Use `Refs #<issue>` when the PR intentionally does not close the issue, such as partial work or when closure is reserved for the repository owner.
 
 ## Product boundaries to preserve
 
