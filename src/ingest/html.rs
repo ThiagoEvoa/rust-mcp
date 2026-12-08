@@ -202,7 +202,7 @@ fn render_children(
                         }
                     }
                     "table" => {
-                        let md = render_table(&elem);
+                        let md = render_table(&elem, base_url)?;
                         if !md.is_empty() {
                             out.push(md);
                         }
@@ -393,54 +393,29 @@ fn render_list(
 }
 
 /// Render a `<table>` to a GFM Markdown table.
-fn render_table(table: &ElementRef) -> String {
+fn render_table(table: &ElementRef, base_url: &Url) -> Result<String, ExtractionError> {
     let tr_sel = Selector::parse("tr").unwrap();
-    let all_trs: Vec<ElementRef> = table.select(&tr_sel).collect();
-    if all_trs.is_empty() {
-        return String::new();
-    }
-    let th_sel = Selector::parse("th").unwrap();
-    let td_sel = Selector::parse("td").unwrap();
-    let mut rows: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
 
-    for (i, tr) in all_trs.iter().enumerate() {
-        let cells: Vec<String> = if i == 0 {
-            // Header row: prefer `<th>` cells.
-            let th_cells: Vec<ElementRef> = tr.select(&th_sel).collect();
-            if !th_cells.is_empty() {
-                th_cells
-                    .iter()
-                    .map(|c| element_text(c))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            } else {
-                tr.select(&td_sel)
-                    .map(|c| element_text(&c))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            }
-        } else {
-            tr.select(&td_sel)
-                .map(|c| element_text(&c))
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-
+    for tr in table.select(&tr_sel) {
+        let cells = tr
+            .child_elements()
+            .filter(|cell| matches!(cell.value().name(), "th" | "td"))
+            // Preserve placeholders and use the same safe link resolution as
+            // paragraphs. A literal pipe must not split a Markdown cell.
+            .map(|cell| render_inline(&cell, base_url).map(|text| text.replace('|', "\\|")))
+            .collect::<Result<Vec<_>, _>>()?;
         if cells.is_empty() {
             continue;
         }
-        let row = format!("| {} |", cells.join(" | "));
-        rows.push(row);
-        if i == 0 {
-            let sep = format!(
-                "|{}|",
-                cells.iter().map(|_| "---").collect::<Vec<_>>().join("|")
-            );
-            rows.push(sep);
+        let is_header = rows.is_empty();
+        rows.push(format!("| {} |", cells.join(" | ")));
+        if is_header {
+            rows.push(format!("|{}", "---|".repeat(cells.len())));
         }
     }
 
-    rows.join("\n")
+    Ok(rows.join("\n"))
 }
 
 /// Extract a fenced code block from a `<pre>` element.
@@ -687,7 +662,7 @@ fn render_content_block(
     let mut parts: Vec<String> = Vec::new();
     match name {
         "table" => {
-            let md = render_table(elem);
+            let md = render_table(elem, base_url)?;
             if !md.is_empty() {
                 parts.push(md);
             }
@@ -825,6 +800,36 @@ mod tests {
     /// Base URL for the Cargo book — under the `/cargo/` boundary.
     fn base() -> Url {
         Url::parse("https://doc.rust-lang.org/cargo/").unwrap()
+    }
+
+    #[test]
+    fn naming_table_retains_external_and_relative_links() {
+        let url = Url::parse("https://rust-lang.github.io/api-guidelines/naming.html").unwrap();
+        let html = include_str!("../../tests/fixtures/upstream/naming.html");
+        let sections = split_article_sections(html, &url).expect("the naming chapter extracts");
+        let casing = sections
+            .iter()
+            .find(|s| s.anchor.as_deref() == Some("casing-conforms-to-rfc-430-c-case"))
+            .expect("the C-CASE section is present");
+        let body = casing.segments.join("\n\n");
+        assert!(body.contains(
+            "| Crates | [unclear](https://github.com/rust-lang/api-guidelines/issues/29) |"
+        ));
+        assert!(body.contains("but see [C-FEATURE](https://rust-lang.github.io/api-guidelines/naming.html#c-feature) |"));
+    }
+
+    #[test]
+    fn table_preserves_empty_cells_and_escapes_literal_pipes() {
+        let article = convert_article(
+            "<main><table><tr><th>Left</th><th>Right</th></tr>
+             <tr><td></td><td>foo | bar</td></tr></table></main>",
+            &base(),
+        )
+        .expect("the table extracts");
+        assert_eq!(
+            article.body,
+            "| Left | Right |\n|---|---|\n|  | foo \\| bar |"
+        );
     }
 
     /// Test (a): a document with nested headings, a table, a list, a stability

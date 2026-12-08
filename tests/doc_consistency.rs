@@ -70,7 +70,7 @@ const EXPECTED_COMMANDS: usize = 29;
 
 /// The `corpus_hash` `list_sources` / the catalog resource advertise — the
 /// `c128-` hash over the compact serialization of the committed manifest.
-const EXPECTED_CORPUS_HASH: &str = "c128-ffaff79b0718435fce66cf3b4b4719eb";
+const EXPECTED_CORPUS_HASH: &str = "c128-ffb114085b7132c660031a6dfbc06a19";
 
 /// The concrete section ids the guides present as copy-pastable. Each must
 /// resolve in the corpus. The first two are the two ids `docs/CLIENTS.md` shows
@@ -97,9 +97,9 @@ const DOCUMENTED_SECTION_IDS: [&str; 9] = [
 /// corpus grew to real content they are **source-specific** (no longer the one
 /// shared `c128-ffa5092e1…` the guides used to print), so each is pinned here.
 const DOCUMENTED_SOURCE_HASHES: [(&str, &str); 8] = [
-    ("api-guidelines", "c128-ffa6caa702a86473fe801b0bcb02d958"),
+    ("api-guidelines", "c128-ffa53c09e2136c09253dbe2b971d2c7b"),
     ("style-guide", "c128-ffa596f39b95d538268ea3a933acba9d"),
-    ("cargo", "c128-ffaa2376401ac2d8420dbc472e05d093"),
+    ("cargo", "c128-ffa81b7faa8f07de442644da0d5f5f4b"),
     ("rustc", "c128-ffa55d2e9ca927751cfbcc7794137903"),
     ("rustup", "c128-ffa5ff983cff5cbc92f95a7ce7f3c250"),
     ("rustfmt", "c128-ffa5483e8818922ce73e4a6f383a9380"),
@@ -117,7 +117,7 @@ const CLOCATION: &str = "Naming#C-CONV";
 /// content hash (`docs/CLIENTS.md` §3.3 (3)).
 const CCODE_SECTION_ID: &str =
     "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv";
-const CCODE_SECTION_HASH: &str = "c128-ffa51d275f6a20c3c6d4a02b1a369f52";
+const CCODE_SECTION_HASH: &str = "c128-ffa5e7286b3fa157017f1bebf063df34";
 
 /// Mirror of `CorpusHash::compute` in `src/model.rs` (a `c128-`-prefixed 128-bit
 /// dual accumulator — **not** FNV-1a). Reproduced here rather than called because

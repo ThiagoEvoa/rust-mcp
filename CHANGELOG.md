@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Command guidance paginates against the full stdio reply size.** Ordinary
+  requests can now read the bundled `cargo metadata` JSON Format section and
+  continue through the rest of the guidance without exceeding 32 KiB.
+- **HTML tables preserve links.** The regenerated offline corpus keeps sources
+  and cross-references that used to be flattened to plain text inside tables.
+- **Oversized local snapshots are rejected without reading the whole file**, so
+  an oversized snapshot can fall back to the bundle without a large allocation.
+
 - **The command-catalog resource is now readable and paginable over stdio**
   ([#199](https://github.com/ThiagoEvoa/rust-mcp/issues/199)). In v0.1.0 the
   catalog resource and `list_sources` advertised the command-catalog page URI

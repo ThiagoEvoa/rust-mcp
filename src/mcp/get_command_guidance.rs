@@ -90,9 +90,10 @@
 //! scans this file's source for the forbidden primitives to keep that guarantee
 //! honest.
 
+use rmcp::ErrorData;
 #[cfg(test)]
 use rmcp::model::Tool;
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, ProtocolVersion};
 
 use crate::commands::{CommandCatalog, CommandGuidanceError, command_guidance_indexed};
 use crate::error::AppError;
@@ -100,8 +101,9 @@ use crate::mcp::schema::{
     CitationView, CommandEntryView, EffectNoteView, GetCommandGuidanceRequest,
     GetCommandGuidanceResponse, SectionView,
 };
-use crate::model::{EffectKind, EffectNote, Section, SnapshotManifest};
-use crate::pagination::{MAX_RESPONSE_BYTES, clamp_query_limit};
+use crate::mcp::{bound_success_result, bounded_map, protocol_error};
+use crate::model::{EffectKind, EffectNote, Section, SnapshotId, SnapshotManifest};
+use crate::pagination::{Cursor, FilterKey, MAX_RESPONSE_BYTES, Operation, clamp_query_limit};
 use crate::provenance::{Instant, StaleThreshold};
 use crate::reads::SectionRead;
 use crate::search::SectionIndex;
@@ -321,14 +323,14 @@ fn note_citation(section_id: &str, source: &str, note: String) -> CitationView {
 /// that one index instead of rebuilding it per request and per cited section —
 /// the regression the issue reports. The entry, provenance, pagination, and
 /// error mapping are identical to the per-call path.
-pub fn get_command_guidance_indexed(
+pub(super) fn get_command_guidance_indexed(
     index: &SectionIndex,
     catalog: &CommandCatalog,
     manifest: &SnapshotManifest,
     request: &GetCommandGuidanceRequest,
     as_of: Instant,
     threshold: StaleThreshold,
-) -> Result<GetCommandGuidanceResponse, CommandGuidanceError> {
+) -> Result<GuidancePage, CommandGuidanceError> {
     // The effective limit: `None` uses the default (five), a value is clamped to
     // the cap (twenty), and `0` yields an empty page. The [037] seam applies the
     // same clamp internally, so the echoed limit matches the page used.
@@ -355,13 +357,18 @@ pub fn get_command_guidance_indexed(
     // 3. Echo the snapshot identity and the effective limit.
     let applied = clamp_query_limit(limit);
 
-    Ok(GetCommandGuidanceResponse {
-        entry,
-        sections,
-        snapshot_id: guidance.snapshot_id.as_str().to_string(),
-        limit: applied as u32,
-        truncated: guidance.page.truncated,
-        next_cursor: guidance.page.next_cursor,
+    Ok(GuidancePage {
+        start_offset: guidance.page.start_offset,
+        next_item_oversized: guidance.page.next_item_oversized,
+        snapshot_id: guidance.snapshot_id.clone(),
+        response: GetCommandGuidanceResponse {
+            entry,
+            sections,
+            snapshot_id: guidance.snapshot_id.as_str().to_string(),
+            limit: applied as u32,
+            truncated: guidance.page.truncated,
+            next_cursor: guidance.page.next_cursor,
+        },
     })
 }
 
@@ -381,59 +388,98 @@ pub fn get_command_guidance(
     // server reuses its own index via `get_command_guidance_indexed` (issue #175).
     let index = SectionIndex::build(manifest);
     get_command_guidance_indexed(&index, catalog, manifest, request, as_of, threshold)
+        .map(|page| page.response)
 }
 
 // ---------------------------------------------------------------------------
 // `CallToolResult` assembly + cap
 // ---------------------------------------------------------------------------
 
-/// Assemble the [`CallToolResult`] for a `get_command_guidance` response.
-///
-/// Mirrors [`get_api_checklist`](crate::mcp::get_api_checklist::result) and
-/// [`get_section`](crate::mcp::get_section::result): the full
-/// [`GetCommandGuidanceResponse`] serialized to JSON rides in `structured_content`
-/// for structured-capable clients, and a compact human-readable summary is the
-/// primary text content block. The response-assembled byte size is then enforced
-/// against the [`MAX_RESPONSE_BYTES`] cap: the [037] page already bounds every
-/// section, so a real response fits and this is a defensive safety net against a
-/// pathological snapshot, surfaced as a typed [`AppError`].
-///
-/// # Errors
-///
-/// Returns [`AppError::RuntimeStart`] when the response exceeds the response cap
-/// or serialization fails.
-pub fn result(resp: &GetCommandGuidanceResponse) -> Result<CallToolResult, AppError> {
+pub(super) struct GuidancePage {
+    response: GetCommandGuidanceResponse,
+    start_offset: usize,
+    next_item_oversized: bool,
+    snapshot_id: SnapshotId,
+}
+
+impl GuidancePage {
+    /// Choose a prefix using the real wire size (both representations, envelope,
+    /// escaped request id, and newline), not the internal pagination payload.
+    /// Mint a cursor only for the prefix we actually send.
+    pub(super) fn into_bounded_result(
+        mut self,
+        version: Option<&ProtocolVersion>,
+        id_wire_bytes: usize,
+    ) -> Result<CallToolResult, ErrorData> {
+        if self.response.sections.is_empty() && self.next_item_oversized && self.response.limit > 0
+        {
+            return Err(self.unpageable_error(id_wire_bytes));
+        }
+        let filter = FilterKey::category(&self.response.entry.key);
+        loop {
+            let result = assemble_result(&self.response, true)
+                .map_err(|error| bounded_map(error, version, id_wire_bytes))?;
+            match bound_success_result(&result, TOOL_NAME, version, id_wire_bytes) {
+                Ok(()) => return Ok(result),
+                // The next cursor is re-minted from the start of this page and
+                // the number of items still present, so the dropped sections
+                // become the first unread items on the next request.
+                Err(_) if self.response.sections.len() > 1 => {
+                    self.response.sections.pop();
+                    self.response.truncated = true;
+                    self.response.next_cursor = Some(
+                        Cursor::mint(
+                            Operation::Catalog,
+                            &filter,
+                            None,
+                            &self.snapshot_id,
+                            self.start_offset + self.response.sections.len(),
+                        )
+                        .to_token(),
+                    );
+                }
+                Err(_) if self.response.sections.len() == 1 => {
+                    // Keep the entire structured body. For text-only clients,
+                    // explicitly direct them to the complete section instead of
+                    // silently clipping a code fence or returning a stuck cursor.
+                    let compact = assemble_result(&self.response, false)
+                        .map_err(|error| bounded_map(error, version, id_wire_bytes))?;
+                    return bound_success_result(&compact, TOOL_NAME, version, id_wire_bytes)
+                        .map(|()| compact)
+                        .map_err(|_| self.unpageable_error(id_wire_bytes));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn unpageable_error(&self, id_wire_bytes: usize) -> ErrorData {
+        let section_id = self.response.entry.upstream_sections.get(self.start_offset);
+        let message = format!(
+            "the '{TOOL_NAME}' section cannot fit within the {}-byte response cap; retry with a \
+             shorter or numeric request id, or read the cited section via get_section",
+            MAX_RESPONSE_BYTES,
+        );
+        let data = section_id.map(|section_id| serde_json::json!({ "section_id": section_id }));
+        let error = ErrorData::new(rmcp::model::ErrorCode::INTERNAL_ERROR, message, data);
+        protocol_error::bound_error(error, id_wire_bytes)
+    }
+}
+
+/// Assemble both result representations. `into_bounded_result` sizes them
+/// together; the structured payload always contains the complete sections.
+fn assemble_result(
+    resp: &GetCommandGuidanceResponse,
+    include_bodies: bool,
+) -> Result<CallToolResult, AppError> {
     let structured = serde_json::to_value(resp).map_err(|e| {
         AppError::runtime_start(
             "encode get_command_guidance structured output",
             Some(Box::new(e)),
         )
     })?;
-    let text = render_text(resp);
-    // The cap is enforced on *both* rendered forms: the structured body carries
-    // every field, so its serialized byte length is the binding measurement,
-    // while the text rendering guards the "both within the cap" contract.
-    let structured_bytes = serde_json::to_string(&structured)
-        .map_err(|e| {
-            AppError::runtime_start(
-                "measure get_command_guidance structured output",
-                Some(Box::new(e)),
-            )
-        })?
-        .len();
-    let byte_len = structured_bytes.max(text.len());
-    if byte_len > MAX_RESPONSE_BYTES {
-        return Err(AppError::runtime_start(
-            format!(
-                "get_command_guidance response ({byte_len} bytes) exceeds the \
-                 {MAX_RESPONSE_BYTES}-byte response cap"
-            ),
-            None,
-        ));
-    }
-    // The text summary is the primary content block; the full structured payload
-    // rides in `structuredContent` for structured-capable clients.
-    let mut call = CallToolResult::success(vec![ContentBlock::text(text)]);
+    let mut call =
+        CallToolResult::success(vec![ContentBlock::text(render_text(resp, include_bodies))]);
     call.structured_content = Some(structured);
     Ok(call)
 }
@@ -446,7 +492,7 @@ pub fn result(resp: &GetCommandGuidanceResponse) -> Result<CallToolResult, AppEr
 /// syntax / examples / prerequisites / compatibility (upstream), and the
 /// separately-labeled effect notes; then one block per resolved section (its id,
 /// title, and body); plus a truncation notice when a `next_cursor` is present.
-pub fn render_text(resp: &GetCommandGuidanceResponse) -> String {
+fn render_text(resp: &GetCommandGuidanceResponse, include_bodies: bool) -> String {
     let entry = &resp.entry;
     let mut lines = Vec::with_capacity(
         8 + entry.syntax.len()
@@ -512,10 +558,14 @@ pub fn render_text(resp: &GetCommandGuidanceResponse) -> String {
             section.id,
             section.freshness,
         ));
-        if !section.body.is_empty() {
-            for body_line in section.body.lines() {
-                lines.push(format!("    {body_line}"));
-            }
+        if include_bodies {
+            lines.push(section.body.clone());
+        } else {
+            lines.push(
+                "    Full Markdown is in structuredContent; text-only clients can call \
+                        get_section with the section id above."
+                    .to_string(),
+            );
         }
     }
     lines.join("\n")
@@ -1178,7 +1228,8 @@ mod tests {
             threshold(),
         )
         .expect("resolves");
-        let call = result(&resp).expect("the response fits the cap");
+        let call = assemble_result(&resp, true).expect("the response assembles");
+        bound_success_result(&call, TOOL_NAME, None, 1).expect("the response fits the cap");
         assert!(!call.content.is_empty(), "a text block is rendered");
         assert!(
             call.structured_content.is_some(),
@@ -1230,9 +1281,16 @@ mod tests {
             truncated: true,
             next_cursor: Some("cursor".to_string()),
         };
-        let err = result(&resp).expect_err("an over-cap response is rejected");
+        let err = GuidancePage {
+            response: resp,
+            start_offset: 0,
+            next_item_oversized: false,
+            snapshot_id: SnapshotId::new("seed").unwrap(),
+        }
+        .into_bounded_result(None, 1)
+        .expect_err("an over-cap response is rejected");
         assert!(
-            err.to_string().contains("response cap"),
+            err.message.contains("response cap"),
             "the error names the response cap: {err}"
         );
     }
@@ -1248,7 +1306,7 @@ mod tests {
             threshold(),
         )
         .expect("resolves");
-        let text = render_text(&resp);
+        let text = render_text(&resp, true);
         assert!(
             text.contains("get_command_guidance —"),
             "the text names the tool"
@@ -1259,7 +1317,7 @@ mod tests {
             "the text labels the effect notes"
         );
         assert!(!text.contains("at 0x"), "no stack-trace-like text");
-        let call = result(&resp).expect("the response assembles");
+        let call = assemble_result(&resp, true).expect("the response assembles");
         assert!(!call.content.is_empty(), "the call carries content");
     }
 

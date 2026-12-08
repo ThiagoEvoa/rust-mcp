@@ -106,7 +106,7 @@ const API_GUIDELINES_SECTION: &str =
     "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv";
 /// Its captured content identity and canonical upstream URL (the citation the
 /// agent records).
-const API_GUIDELINES_HASH: &str = "c128-ffa51d275f6a20c3c6d4a02b1a369f52";
+const API_GUIDELINES_HASH: &str = "c128-ffa5e7286b3fa157017f1bebf063df34";
 const API_GUIDELINES_URL: &str = "https://rust-lang.github.io/api-guidelines/naming.html#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv";
 /// The guideline-code citation note the section carries.
 const API_GUIDELINES_NOTE: &str = "guideline code: C-CONV";

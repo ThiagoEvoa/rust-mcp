@@ -101,7 +101,7 @@ const SECTION_ID: &str =
     "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv";
 
 /// The section's captured content identity (provenance the citation carries).
-const SECTION_CONTENT_HASH: &str = "c128-ffa51d275f6a20c3c6d4a02b1a369f52";
+const SECTION_CONTENT_HASH: &str = "c128-ffa5e7286b3fa157017f1bebf063df34";
 
 /// The section's canonical upstream URL (the citation the agent records).
 const SECTION_CANONICAL_URL: &str = "https://rust-lang.github.io/api-guidelines/naming.html#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv";

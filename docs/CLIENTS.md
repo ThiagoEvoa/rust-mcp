@@ -206,7 +206,7 @@ per-source `content_hash` (now **source-specific**), `document_count`,
 ```json
 {
   "command_catalog_uri": "rust-docs://snapshots/rust-docs-bundled-seed/commands",
-  "corpus_hash": "c128-ffaff79b0718435fce66cf3b4b4719eb",
+  "corpus_hash": "c128-ffb114085b7132c660031a6dfbc06a19",
   "schema_version": "1",
   "snapshot_id": "rust-docs-bundled-seed",
   "commands": [
@@ -217,9 +217,9 @@ per-source `content_hash` (now **source-specific**), `document_count`,
     "rustc", "rustfmt", "rustdoc"
   ],
   "sources": [
-    { "id": "api-guidelines", "title": "Rust API Guidelines", "channel": "rolling", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 13, "section_count": 96, "content_hash": "c128-ffa6caa702a86473fe801b0bcb02d958", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://rust-lang.github.io/api-guidelines/about.html" },
+    { "id": "api-guidelines", "title": "Rust API Guidelines", "channel": "rolling", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 13, "section_count": 96, "content_hash": "c128-ffa53c09e2136c09253dbe2b971d2c7b", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://rust-lang.github.io/api-guidelines/about.html" },
     { "id": "style-guide", "title": "Rust Style Guide", "channel": "stable", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 7, "section_count": 71, "content_hash": "c128-ffa596f39b95d538268ea3a933acba9d", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://doc.rust-lang.org/style-guide/index.html" },
-    { "id": "cargo", "title": "The Cargo Book", "channel": "stable", "fetched_at": "2026-11-18T00:00:00Z", "freshness": "unknown", "document_count": 22, "section_count": 326, "content_hash": "c128-ffaa2376401ac2d8420dbc472e05d093", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://doc.rust-lang.org/cargo/" },
+    { "id": "cargo", "title": "The Cargo Book", "channel": "stable", "fetched_at": "2026-11-18T00:00:00Z", "freshness": "unknown", "document_count": 22, "section_count": 326, "content_hash": "c128-ffa81b7faa8f07de442644da0d5f5f4b", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://doc.rust-lang.org/cargo/" },
     { "id": "rustc", "title": "The rustc Book", "channel": "stable", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 1, "section_count": 46, "content_hash": "c128-ffa55d2e9ca927751cfbcc7794137903", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://doc.rust-lang.org/rustc/" },
     { "id": "rustup", "title": "The rustup Book", "channel": "rolling", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 7, "section_count": 26, "content_hash": "c128-ffa5ff983cff5cbc92f95a7ce7f3c250", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://rust-lang.github.io/rustup/" },
     { "id": "rustfmt", "title": "rustfmt reference", "channel": "stable", "fetched_at": "2026-10-30T00:00:00Z", "freshness": "unknown", "document_count": 2, "section_count": 277, "content_hash": "c128-ffa5483e8818922ce73e4a6f383a9380", "parser": "rust-docs-mcp/seed-2", "entry_url": "https://github.com/rust-lang/rustfmt#readme" },
@@ -250,7 +250,7 @@ hits total (`limit` 5, `truncated` false); the client reads the top hit:
       "section_id": "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv",
       "source": "api-guidelines",
       "title": "Rust API Guidelines",
-      "score": 4.9826871303507545,
+      "score": 6.979018045882058,
       "excerpt": "## Ad-hoc conversions follow as_, to_, into_ conventions (C-CONV) Conversions should be provided as methods, with names prefixed as follows: | Prefix | Cost | Ownership | |---|---|---| | as_ | Free | borrowed -> borrowed | | to_ | Expensi…",
       "citations": [
         { "source": "api-guidelines", "section_id": "api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv", "title": "Rust API Guidelines", "url": "https://rust-lang.github.io/api-guidelines/naming.html#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv", "note": "canonical upstream document" },
@@ -276,7 +276,7 @@ section the search returned, so the search-to-section step is a **true chain**
     "source": "api-guidelines",
     "doc_title": "Rust API Guidelines",
     "snapshot_id": "rust-docs-bundled-seed",
-    "content_hash": "c128-ffa51d275f6a20c3c6d4a02b1a369f52",
+    "content_hash": "c128-ffa5e7286b3fa157017f1bebf063df34",
     "freshness": "unknown",
     "canonical_url": "https://rust-lang.github.io/api-guidelines/naming.html#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv",
     "chapter_path": "naming",

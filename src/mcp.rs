@@ -825,8 +825,9 @@ impl DocsServer {
                     self.threshold,
                 )
                 .map_err(|e| bounded_map(e, version, id_wire_bytes))?;
-                crate::mcp::get_command_guidance::result(&resp)
-                    .map_err(|e| bounded_map(e, version, id_wire_bytes))?
+                return resp
+                    .into_bounded_result(version, id_wire_bytes)
+                    .map(Into::into);
             }
             other => {
                 // #154: the unknown-tool name is user-controlled and is echoed in

@@ -57,7 +57,9 @@ use crate::model::{
     SectionId, SnapshotId, SnapshotManifest, Source, SourceId, Timestamp, Url, ValidationSummary,
 };
 use crate::provenance::{Instant, StaleThreshold, ToolchainCompat, classify_compatibility};
-use crate::reads::{ReadError, get_api_checklist, get_section};
+use crate::reads::{
+    ReadError, get_api_checklist, get_api_checklist_indexed, get_section, get_section_indexed,
+};
 use crate::registry::host_is_registered;
 use crate::search::SectionIndex;
 use std::collections::BTreeSet;
@@ -261,11 +263,12 @@ fn corpus_for_catalog(catalog: &CommandCatalog) -> Vec<Section> {
 /// is the snapshot it was served from — and whose owning source is present in
 /// that same snapshot.
 fn assert_section_consistent(
+    index: &SectionIndex,
     manifest: &SnapshotManifest,
     id: &SectionId,
     context: &str,
 ) -> Section {
-    let read = get_section(manifest, id, seed_as_of(), StaleThreshold::default())
+    let read = get_section_indexed(index, manifest, id, seed_as_of(), StaleThreshold::default())
         .unwrap_or_else(|err| panic!("{context}: expected `{id}` to resolve, got {err:?}"));
 
     // The resolved section's own identity matches the id that was requested.
@@ -337,7 +340,7 @@ fn ac1_bundled_corpus_is_internally_consistent() {
         );
         // …and the reads seam resolves it with a matching source URL and
         // snapshot identity.
-        assert_section_consistent(&m, &section.id, "bundled section");
+        assert_section_consistent(&index, &m, &section.id, "bundled section");
     }
 }
 
@@ -366,7 +369,7 @@ fn ac1_search_hits_resolve_in_the_same_snapshot() {
     ] {
         for hit in index.search(query) {
             surfaced += 1;
-            assert_section_consistent(&m, &hit.section_id, "search hit");
+            assert_section_consistent(&index, &m, &hit.section_id, "search hit");
         }
     }
     assert!(surfaced > 0, "the probes surfaced at least one search hit");
@@ -379,7 +382,8 @@ fn ac1_search_hits_resolve_in_the_same_snapshot() {
 #[test]
 fn ac1_checklist_explanations_resolve_in_the_same_snapshot() {
     let m = manifest();
-    let read = get_api_checklist(&m, None).expect("all categories resolve");
+    let index = SectionIndex::build(&m);
+    let read = get_api_checklist_indexed(&index, &m, None).expect("all categories resolve");
     assert!(
         !read.entries.is_empty(),
         "the bundled corpus carries checklist entries"
@@ -387,7 +391,7 @@ fn ac1_checklist_explanations_resolve_in_the_same_snapshot() {
 
     for entry in &read.entries {
         for reference in &entry.explanation_sections {
-            assert_section_consistent(&m, reference, "checklist explanation");
+            assert_section_consistent(&index, &m, reference, "checklist explanation");
         }
     }
 }
@@ -403,16 +407,22 @@ fn ac1_command_citations_resolve_in_the_same_snapshot() {
     assert!(!catalog.keys().is_empty(), "the catalog is non-empty");
 
     let m = fixture_manifest("command-catalog", corpus_for_catalog(&catalog), vec![]);
+    let index = SectionIndex::build(&m);
     for key in catalog.keys() {
         let resolved = catalog
-            .resolve(&m, &key)
+            .resolve_indexed(&index, &m, &key)
             .expect("every catalog key resolves its citations");
         assert!(
             !resolved.sections.is_empty(),
             "key `{key}` cites at least one section"
         );
         for section in &resolved.sections {
-            assert_section_consistent(&m, &section.id, &format!("command citation `{key}`"));
+            assert_section_consistent(
+                &index,
+                &m,
+                &section.id,
+                &format!("command citation `{key}`"),
+            );
         }
     }
 }

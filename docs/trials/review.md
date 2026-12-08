@@ -30,7 +30,7 @@ current ids and passes. The current (`seed-2`) ids the three findings resolve to
 
 | Recorded below (pre-#150) | Current `seed-2` section id (content hash) |
 | --- | --- |
-| F-1 conversion — `api-guidelines/about` (`C-CONV`) | `api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv` (`c128-ffa51d275f6a20c3c6d4a02b1a369f52`) |
+| F-1 conversion — `api-guidelines/about` (`C-CONV`) | `api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv` (`c128-ffa5e7286b3fa157017f1bebf063df34`) |
 | F-2 Clippy lint — `clippy/configuration` | `clippy/clippy-catalog#unwrap_used` (`c128-ffa531aa94de0f70e2b6956e7bc807b5`) |
 | F-3 style — `style-guide/intro` | `style-guide/expressions#casts-as` (`c128-ffa58b2eca2ddeefbc32644e4bf612b4`) |
 
