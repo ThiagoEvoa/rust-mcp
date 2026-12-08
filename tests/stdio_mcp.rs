@@ -2400,7 +2400,7 @@ async fn read_response_until(
 // ---------------------------------------------------------------------------
 
 /// The largest valid `get_command_guidance` page for `rustfmt` in the shipped
-/// corpus: 12 sections (a 32,521-byte frame with a 1-byte request id, just
+/// corpus: 12 sections (a 32,520-byte frame with a 1-byte request id, just
 /// under the 32 KiB response cap), a real continuation to follow. A `limit`
 /// above this overflows the cap, and the server refuses it with a bounded,
 /// actionable error (issue #209), so 12 is the "large but valid" input the
