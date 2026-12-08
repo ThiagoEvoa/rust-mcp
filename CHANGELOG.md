@@ -16,11 +16,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+A backward-compatible patch release focused on reliable pagination, bounded MCP
+responses, retrieval quality, and lower-cost section reads. The five tools,
+eight source collections, snapshot schema, and source-install distribution are
+unchanged.
+
 ### Fixed
+
+- **Search ranks primary guideline explanations first**, rather than inherited
+  sections carrying the same code. Natural-language retrieval handles regular
+  plurals and two-part hyphenated compounds better, with refined heading, title,
+  and named-source ranking. The shipped-corpus section-level top-five recall gate
+  now passes at 38/42 (90.5%), with all 10 exact-match cases first; remaining
+  misses and content gaps are documented ([#214](https://github.com/ThiagoEvoa/rust-mcp/pull/214)).
+- **Complete successful tool replies and error frames respect the 32 KiB cap**,
+  accounting for both content representations, JSON escaping, request IDs, the
+  JSON-RPC envelope, and stdio framing. Catalog pages adapt to long or
+  escape-dense request IDs; requests that cannot fit receive bounded errors or
+  transport rejection instead of an oversized reply
+  ([#207](https://github.com/ThiagoEvoa/rust-mcp/pull/207),
+  [#215](https://github.com/ThiagoEvoa/rust-mcp/pull/215)).
+- **Advertised command-catalog continuation URIs remain readable** for long
+  snapshot IDs. Compact cursors avoid repeating the snapshot ID, previously
+  issued full-form cursors remain supported, and malformed raw query characters
+  or overlong continuation links are rejected before publication or use
+  ([#208](https://github.com/ThiagoEvoa/rust-mcp/pull/208)).
 
 - **Command guidance paginates against the full stdio reply size.** Ordinary
   requests can now read the bundled `cargo metadata` JSON Format section and
-  continue through the rest of the guidance without exceeding 32 KiB.
+  continue through the rest of the guidance without exceeding 32 KiB
+  ([#218](https://github.com/ThiagoEvoa/rust-mcp/pull/218)).
 - **HTML tables preserve links.** The regenerated offline corpus keeps sources
   and cross-references that used to be flattened to plain text inside tables.
 - **Oversized local snapshots are rejected without reading the whole file**, so
@@ -68,9 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unsound in principle. The parser now rejects those characters at the grammar
   boundary as the same typed malformed-URI error the other malformed forms
   produce (a bounded `INVALID_PARAMS`); no canonical URI carries them, so no
-  valid read is affected, and a trailing raw space — escaping-neutral — still
-  reads. `CommandPageView` also gained a focused output-schema conformance
-  test.
+  valid read is affected. The canonical-query validation described above also
+  rejects raw whitespace. `CommandPageView` gained a focused output-schema
+  conformance test.
 
 - **The root catalog resource is now bounded on the wire and stays discoverable
   under wide entries**
@@ -92,6 +119,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `INTERNAL_ERROR` naming its key — never an oversized frame. The bundled
   narrow-corpus root page is unchanged, and the five tools, section resources,
   and the immutable offline snapshot are unaffected.
+
+### Changed
+
+- Section reads use an average O(1) hash lookup instead of scanning the corpus
+  ([#197](https://github.com/ThiagoEvoa/rust-mcp/pull/197)). Consistency tests
+  reuse the search index without removing assertions.
+- Removed stale dead-code scaffolding and clarified infallible fetch-result
+  handling ([#195](https://github.com/ThiagoEvoa/rust-mcp/pull/195),
+  [#198](https://github.com/ThiagoEvoa/rust-mcp/pull/198)).
+- Added this changelog, reconciled completion/CI documentation with the delivered
+  MVP, and documented the issue-linking convention in repository instructions
+  and a pull-request template
+  ([#196](https://github.com/ThiagoEvoa/rust-mcp/pull/196),
+  [#216](https://github.com/ThiagoEvoa/rust-mcp/pull/216),
+  [#217](https://github.com/ThiagoEvoa/rust-mcp/pull/217)).
 
 ## [0.1.0] - 2026-11-19
 
@@ -125,7 +167,7 @@ of [`plan.md`](plan.md) §10 — with the acceptance audit recorded in
   wire `resources/read` to that page: reading the advertised URI failed, and a
   truncated root catalog offered only a raw `next_cursor` with no concrete
   next-page URI to follow. (The command-catalog page became readable in the
-  Unreleased fix below.)
+  v0.1.1 fix above.)
 - **An immutable local snapshot model**: retrieval works offline from a bundled
   or previously synchronized snapshot; `sync` is the only command that uses the
   network and publishes a new snapshot atomically, preserving the last valid
@@ -141,5 +183,6 @@ of [`plan.md`](plan.md) §10 — with the acceptance audit recorded in
   attribution in `THIRD_PARTY_NOTICES.md` and
   [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md).
 
-[Unreleased]: https://github.com/ThiagoEvoa/rust-mcp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ThiagoEvoa/rust-mcp/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/ThiagoEvoa/rust-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ThiagoEvoa/rust-mcp/releases/tag/v0.1.0
