@@ -164,7 +164,7 @@ rust-docs-mcp status:
     last checked: unknown
     fetched:      2026-10-30T00:00:00Z
     upstream:     unknown
-    content:      c128-ffa6caa702a86473fe801b0bcb02d958
+    content:      c128-ffa53c09e2136c09253dbe2b971d2c7b
     stale:        unknown
   [style-guide] Rust Style Guide
     ...

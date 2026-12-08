@@ -796,6 +796,8 @@ pub struct ResponsePage {
     pub snapshot_id: String,
     /// The operation this page belongs to.
     pub operation: Operation,
+    /// Offset of the first item, for transports that must fit a smaller prefix.
+    pub(crate) start_offset: usize,
     /// The items returned on this page (each fits within the cap).
     pub items: Vec<Item>,
     /// The number of items returned (`== items.len()`).
@@ -970,6 +972,7 @@ pub fn paginate_items(
     Ok(ResponsePage {
         snapshot_id: snapshot_id.as_str().to_string(),
         operation: op,
+        start_offset: start,
         items: chosen,
         returned,
         truncated,

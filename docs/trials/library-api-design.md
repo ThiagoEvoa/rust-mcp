@@ -25,7 +25,7 @@ The current (`seed-2`) ids this narrative resolves to:
 | Recorded below (pre-#150) | Current `seed-2` section id (content hash) |
 | --- | --- |
 | `api-guidelines/about` (intro; `C-CONV` names it here) | `api-guidelines/about#rust-api-guidelines` (`c128-ffa52d2bfbdf2360035feb7ab9cec81b`) |
-| `C-CONV` checklist / explanation | `api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv` (`c128-ffa51d275f6a20c3c6d4a02b1a369f52`); the checklist now ships 15 entries, not one |
+| `C-CONV` checklist / explanation | `api-guidelines/naming#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv` (`c128-ffa5e7286b3fa157017f1bebf063df34`); the checklist now ships 15 entries, not one |
 | `style-guide/intro` (the natural-language match) | `style-guide` chapters now ship as anchored sections, e.g. `style-guide/expressions#casts-as` (`c128-ffa58b2eca2ddeefbc32644e4bf612b4`); the natural-language "conversion-naming" low-recall miss is a pre-#150 outcome and may differ on `seed-2` |
 
 To regenerate a current transcript, run the trial with

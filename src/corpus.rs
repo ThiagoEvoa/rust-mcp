@@ -63,7 +63,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -819,7 +819,7 @@ pub enum PublishError {
     Schema(SchemaError),
     /// A snapshot file exceeded the on-disk size bound ([`MAX_SNAPSHOT_BYTES`]).
     TooLarge {
-        /// The file's size in bytes.
+        /// The file's size in bytes, or the minimum observed on a bounded read.
         bytes: usize,
         /// The on-disk size bound that was exceeded.
         limit: usize,
@@ -879,7 +879,7 @@ impl fmt::Display for PublishError {
             Self::Schema(error) => write!(f, "schema or serialization error: {error}"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
-                "snapshot is {bytes} bytes, exceeding the {limit}-byte on-disk limit"
+                "snapshot is at least {bytes} bytes, exceeding the {limit}-byte on-disk limit"
             ),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Lock(err) => write!(f, "could not acquire the sync writer lock: {err}"),
@@ -1143,16 +1143,41 @@ pub fn publish_snapshot(
 /// leftover from an interrupted run cannot masquerade as a published snapshot.
 pub fn load_published_snapshot(data_dir: &Path) -> Result<SnapshotManifest, PublishError> {
     let path = published_path(data_dir);
-    let bytes = fs::read(&path).map_err(|e| PublishError::io("reading published snapshot", e))?;
-    if !within_size_limit(bytes.len()) {
-        return Err(PublishError::too_large(bytes.len()));
+    let file =
+        fs::File::open(&path).map_err(|e| PublishError::io("reading published snapshot", e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| PublishError::io("measuring published snapshot", e))?
+        .len();
+    if len > MAX_SNAPSHOT_BYTES as u64 {
+        return Err(PublishError::too_large(
+            usize::try_from(len).unwrap_or(usize::MAX),
+        ));
     }
+    // Metadata alone cannot enforce the limit if the underlying file grows
+    // after the check. Detect overflow by reading at most one extra byte.
+    let bytes = read_bounded_snapshot(file, MAX_SNAPSHOT_BYTES)?;
     let json = String::from_utf8(bytes).map_err(|e| {
         PublishError::Schema(SchemaError::Json(format!(
             "published snapshot is not valid UTF-8: {e}"
         )))
     })?;
     SnapshotManifest::from_json_str(&json).map_err(PublishError::from)
+}
+
+fn read_bounded_snapshot(input: impl Read, limit: usize) -> Result<Vec<u8>, PublishError> {
+    let mut bytes = Vec::new();
+    input
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| PublishError::io("reading published snapshot", e))?;
+    if bytes.len() > limit {
+        return Err(PublishError::TooLarge {
+            bytes: bytes.len(),
+            limit,
+        });
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +1979,31 @@ mod tests {
             !within_size_limit(MAX_SNAPSHOT_BYTES + 1),
             "a file one byte over the limit is rejected",
         );
+    }
+
+    #[test]
+    fn snapshot_reader_accepts_exact_limit_and_stops_one_byte_after() {
+        assert_eq!(read_bounded_snapshot(&b"1234"[..], 4).unwrap(), b"1234");
+        let mut input = &b"12345678"[..];
+        let err = read_bounded_snapshot(&mut input, 4).unwrap_err();
+        assert!(matches!(err, PublishError::TooLarge { bytes: 5, limit: 4 }));
+        assert_eq!(input, b"678", "only one byte beyond the limit was read");
+    }
+
+    #[test]
+    fn published_snapshot_file_over_the_limit_is_rejected_as_too_large() {
+        let dir = temp_data_dir();
+        let path = published_path(&dir.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = MAX_SNAPSHOT_BYTES + 1;
+        fs::File::create(path)
+            .unwrap()
+            .set_len(bytes as u64)
+            .unwrap();
+        assert!(matches!(
+            load_published_snapshot(&dir.0),
+            Err(PublishError::TooLarge { bytes: found, limit: MAX_SNAPSHOT_BYTES }) if found == bytes
+        ));
     }
 
     // -------------------------------------------------------------------
