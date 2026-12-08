@@ -2400,10 +2400,12 @@ async fn read_response_until(
 // ---------------------------------------------------------------------------
 
 /// The largest valid `get_command_guidance` page for `rustfmt` in the shipped
-/// corpus: 15 sections (~30 KiB, under the 32 KiB response cap), a real
-/// continuation to follow. A `limit` above this overflows the cap and the server
-/// refuses it, so 15 is the "large but valid" input the burst exercises.
-const LARGE_GUIDANCE_LIMIT: usize = 15;
+/// corpus: 12 sections (a 32,521-byte frame with a 1-byte request id, just
+/// under the 32 KiB response cap), a real continuation to follow. A `limit`
+/// above this overflows the cap, and the server refuses it with a bounded,
+/// actionable error (issue #209), so 12 is the "large but valid" input the
+/// burst exercises.
+const LARGE_GUIDANCE_LIMIT: usize = 12;
 /// The worst-supported command — the most-cited (`rustfmt`, 50 sections in the
 /// shipped corpus), the one whose per-section index rebuilds the issue reports.
 const WORST_GUIDANCE_COMMAND: &str = "rustfmt";
@@ -4225,6 +4227,251 @@ async fn ordinary_string_request_ids_walk_the_full_ordered_catalog() {
         "an ordinary string id still walks the snapshot file's full ordered \
          inventory — no skips, no duplicates, no repeats"
     );
+
+    client.close_and_wait_clean().await;
+}
+
+// ---------------------------------------------------------------------------
+// [P2][MCP] #209 — the 32 KiB cap on successful tool replies.
+//
+// The per-tool seams bound the structured payload and the text rendering
+// *separately*, but one success frame carries both representations plus the
+// echoed request id, the JSON-RPC envelope, and the stdio framing newline. The
+// issue measured a successful `rustfmt` guidance reply at 34,487 raw wire bytes
+// with a long string request id (22,486 with a small numeric id) — over the
+// 32,768-byte cap. The dispatch-seam success-frame gate measures the complete
+// serialized frame and refuses an over-cap reply with a bounded, actionable
+// error instead of publishing it. These tests drive the real spawned `serve`
+// binary and measure the *raw wire bytes* of each frame.
+// ---------------------------------------------------------------------------
+
+/// The exact fixed bytes the JSON-RPC response envelope contributes to a
+/// successful `tools/call` frame beyond the echoed id and the serialized
+/// `result` object: `{"jsonrpc":"2.0","id":` (22) + `,"result":` (10) + `}`
+/// (1) + the framing newline (1). The success-frame gate owns this constant;
+/// the identity assertion below pins it against the real wire, so an SDK
+/// serialization change fails a check instead of silently under-counting.
+const SUCCESS_FRAME_ENVELOPE_BYTES: usize = 22 + 10 + 1 + 1;
+
+/// #209 (AC1/AC3): the measured `rustfmt` guidance case, on the wire, for both
+/// id shapes. The numeric-id reply succeeds with both content representations
+/// in one frame under the cap, and its raw wire size decomposes exactly into
+/// the envelope constant plus the id's and result's wire bytes. The long
+/// string id that made the same reply overrun the cap is refused with a
+/// bounded, correctly correlated, actionable error — and the session stays
+/// healthy, with the page's continuation cursor still walkable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_reply_stays_within_the_cap_for_numeric_and_long_string_ids() {
+    let mut client = Client::new().await;
+    let arguments =
+        json!({ "name": "get_command_guidance", "arguments": { "command": "rustfmt" } });
+
+    // ---- The numeric-id success frame: complete, bounded, both forms. ------
+    let success = client
+        .request_with_id("tools/call", &arguments, &json!(1))
+        .await;
+    assert_eq!(
+        success.get("error"),
+        None,
+        "the measured numeric-id case must succeed, not error: {success}"
+    );
+    let result = success
+        .get("result")
+        .expect("the success frame carries a result object");
+    assert!(
+        result
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| !blocks.is_empty()),
+        "the success frame carries its text content blocks: {result}"
+    );
+    assert!(
+        result.get("structuredContent").is_some(),
+        "the success frame carries its structured payload in the same frame: {result}"
+    );
+
+    let wire = client.last_frame_bytes();
+    assert!(
+        wire <= MAX_RESPONSE_BYTES,
+        "the complete success frame — both content representations, the echoed id, \
+         the envelope, and the stdio framing — must stay under the \
+         {MAX_RESPONSE_BYTES}-byte cap, but was {wire} bytes"
+    );
+
+    // Pin the frame decomposition the gate's envelope constant claims:
+    // frame = envelope(34) + id wire bytes + serialized result bytes.
+    let result_wire = serialized_frame_bytes(result);
+    assert_eq!(
+        wire,
+        SUCCESS_FRAME_ENVELOPE_BYTES + 1 + result_wire,
+        "the raw wire frame must decompose exactly into the envelope constant, the \
+         1-byte numeric id, and the serialized result object"
+    );
+
+    // The measured case truncates with an explicit continuation cursor; the
+    // success path preserves it, and the cursor still resolves on a follow-up
+    // call (continuation semantics are intact).
+    let payload = &result["structuredContent"];
+    let next_cursor = payload["next_cursor"]
+        .as_str()
+        .expect("the measured guidance page is truncated and advertises its cursor");
+    let resumed = client
+        .request_with_id(
+            "tools/call",
+            &json!({
+                "name": "get_command_guidance",
+                "arguments": { "command": "rustfmt", "cursor": next_cursor },
+            }),
+            &json!(2),
+        )
+        .await;
+    assert_eq!(
+        resumed.get("error"),
+        None,
+        "the continuation cursor still resolves after the bounded reply: {resumed}"
+    );
+    assert!(
+        client.last_frame_bytes() <= MAX_RESPONSE_BYTES,
+        "the continuation frame stays under the cap too"
+    );
+
+    // ---- The long string id: refused with a bounded, actionable error. -----
+    // The issue's repro shape: a 12,000-character string id (12,002 wire
+    // bytes) pushed the same reply to 34,487 bytes. The gate must refuse the
+    // over-cap frame — never publish it — with a correctly correlated,
+    // actionable error that itself stays under the cap.
+    let long_id = json!("i".repeat(12_000));
+    assert_eq!(
+        string_id_wire_bytes(&"i".repeat(12_000)),
+        12_002,
+        "the test id's serialized form is the size the issue reports"
+    );
+    let refused = client
+        .request_with_id("tools/call", &arguments, &long_id)
+        .await;
+    assert_eq!(
+        refused.get("id"),
+        Some(&long_id),
+        "the refusal echoes the long string request id verbatim: {refused}"
+    );
+    let error = refused
+        .get("error")
+        .expect("the over-cap reply must be refused with a JSON-RPC error");
+    assert_eq!(
+        error.get("code"),
+        Some(&json!(rmcp_internal_error_code())),
+        "the refusal is a bounded INTERNAL_ERROR, matching the catalog page-budget \
+         rejection's class: {refused}"
+    );
+    let message = error["message"]
+        .as_str()
+        .expect("the refusal carries a message");
+    assert!(
+        message.contains("32768-byte response cap"),
+        "the refusal names the cap it enforced: {message}"
+    );
+    assert!(
+        message.contains("smaller"),
+        "the refusal is actionable — it names the retry with a smaller page limit: {message}"
+    );
+    assert_eq!(
+        error["data"]["tool"],
+        json!("get_command_guidance"),
+        "the refusal's data names the tool: {refused}"
+    );
+    assert_eq!(
+        error["data"]["limit"],
+        json!(MAX_RESPONSE_BYTES),
+        "the refusal's data carries the cap: {refused}"
+    );
+    assert!(
+        error["data"]["bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > MAX_RESPONSE_BYTES as u64),
+        "the refusal's data records the over-cap frame size it measured: {refused}"
+    );
+    let refused_wire = client.last_frame_bytes();
+    assert!(
+        refused_wire <= MAX_RESPONSE_BYTES,
+        "the refusal frame itself stays under the {MAX_RESPONSE_BYTES}-byte cap, but \
+         was {refused_wire} bytes"
+    );
+
+    // ---- The session is still healthy after the refusal. -------------------
+    let again = client
+        .request_with_id("tools/call", &arguments, &json!(3))
+        .await;
+    assert_eq!(
+        again.get("error"),
+        None,
+        "the session still serves the measured case after the refusal: {again}"
+    );
+    assert!(
+        client.last_frame_bytes() <= MAX_RESPONSE_BYTES,
+        "the post-refusal frame stays under the cap"
+    );
+
+    client.close_and_wait_clean().await;
+}
+
+/// The SDK's `INTERNAL_ERROR` code (`-32603`), mirrored here so the test never
+/// imports the SDK's model types into the wire-level assertions.
+fn rmcp_internal_error_code() -> i32 {
+    -32603
+}
+
+/// #209 (AC1/AC3): every successful tool reply stays within the cap on the
+/// wire — the complete frame, both content representations included — and the
+/// ordinary numeric-id requests keep succeeding. The catalog resource and the
+/// error-response bounds have their own dedicated #154/#205 regressions; this
+/// check pins the *success* path the issue reports as unbounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_tool_results_stay_within_the_cap() {
+    let mut client = Client::new().await;
+
+    // One section id to read: the first section the guidance page resolves.
+    let guidance = client
+        .request_with_id(
+            "tools/call",
+            &json!({
+                "name": "get_command_guidance",
+                "arguments": { "command": "rustfmt" },
+            }),
+            &json!(1),
+        )
+        .await;
+    let section_id = guidance["result"]["structuredContent"]["sections"][0]["id"]
+        .as_str()
+        .expect("the guidance page resolves at least one section")
+        .to_string();
+
+    let calls = [
+        ("list_sources", json!({})),
+        ("search_docs", json!({ "query": "build" })),
+        ("get_section", json!({ "section_id": section_id })),
+        ("get_api_checklist", json!({})),
+        ("get_command_guidance", json!({ "command": "rustfmt" })),
+    ];
+    for (index, (name, arguments)) in calls.iter().enumerate() {
+        let response = client
+            .request_with_id(
+                "tools/call",
+                &json!({ "name": name, "arguments": arguments }),
+                &json!(10 + index as u64),
+            )
+            .await;
+        assert_eq!(
+            response.get("error"),
+            None,
+            "`{name}` must succeed for the cap check: {response}"
+        );
+        let wire = client.last_frame_bytes();
+        assert!(
+            wire <= MAX_RESPONSE_BYTES,
+            "the complete `{name}` success frame must stay under the \
+             {MAX_RESPONSE_BYTES}-byte cap, but was {wire} bytes"
+        );
+    }
 
     client.close_and_wait_clean().await;
 }
