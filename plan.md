@@ -1,7 +1,7 @@
 # Rust Documentation MCP — Project Plan
 
-Date: 2026-10-28  
-Status: Implementation plan; no application code exists yet.
+Date: 2026-10-28 (reconciled 2026-12-08, issue [#210](https://github.com/ThiagoEvoa/rust-mcp/issues/210))  
+Status: Implemented and released. This plan was carried to completion: `rust-docs-mcp` v0.1.0 is published (tag `v0.1.0`) and every task in issues #1–#72 is closed with merged, validated PRs. The §10 checkboxes below record per-milestone completion evidence; the original proposal text is otherwise preserved.
 
 ## 1. Goal and confirmed scope
 
@@ -292,8 +292,8 @@ Complete these in dependency order. Each milestone should leave a demonstrable r
 ### M1 — Bootstrap and confirm compatibility
 
 - [x] Select released SDK/dependency versions, Rust toolchain, edition, MSRV, and supported protocol versions. Recorded in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): rmcp 3.8.0 / rmcp-macros 3.8.0, edition 2024, MSRV 1.88, stable toolchain; protocol `KNOWN_VERSIONS` (latest 2026-07-28, no `initialize`); first client is the in-process SDK test client, with real-world clients still to test.
-- [ ] Create the Cargo package, CLI skeleton, typed errors, and stderr tracing.
-- [ ] Establish a stdio lifecycle/discovery smoke test using the official SDK client.
+- [x] Create the Cargo package, CLI skeleton, typed errors, and stderr tracing. Recorded in `Cargo.toml`, `src/main.rs`, `src/lib.rs`, `src/error.rs`, and `src/logging.rs` (tasks [002]–[004], issues #2–#4, merged PRs #74–#76).
+- [x] Establish a stdio lifecycle/discovery smoke test using the official SDK client. Recorded in `tests/stdio_lifecycle.rs` (task [005], issue #5, merged PR #77); the lifecycle is exercised again by the later stdio suites ([057]/#57, [059]/#59, [060]/#60).
 - [x] Inspect upstream content licenses and define the bundled snapshot attribution policy. Recorded in [docs/LICENSING.md](docs/LICENSING.md): all eight source collections are permissively licensed under *MIT OR Apache-2.0* by the Rust Project; distribution-notice obligations and an explicit per-source first-sync fallback are defined (no source currently triggers the fallback).
 
 Exit: a client can connect to the server and disconnect cleanly; no diagnostic output contaminates stdout.
@@ -301,39 +301,39 @@ Exit: a client can connect to the server and disconnect cleanly; no diagnostic o
 ### M2 — Build a trustworthy documentation corpus
 
 - [x] Register all eight sources, allowed paths/aliases, document formats, and bounded fetching policies. Recorded in `src/registry.rs` (task [009], issue #9): `SourceCollection` enumerates exactly the eight approved ids; each collection owns fixed `Boundary` rules pinning the permitted host(s), path prefixes, `DocFormat`, and `Parser`; the Clippy legacy `rust-lang.github.io/rust-clippy/stable/` host is an explicit `Boundary::Alias` to the canonical catalog, and rustfmt's fetch boundary is restricted to the two approved static files (`README.md`, `Configurations.md`) at a resolved commit under `raw.githubusercontent.com/rust-lang/rustfmt/`. `resolve_url`/`resolve_source` reject any arbitrary host, off-boundary path, or unregistered id. Per-collection *byte/entry download limits* (the quantitative part of "bounded") and *redirect resolution at fetch time* are explicitly handed to task [010]; [009] establishes the boundary *shape* those limits run against. As a deliberate consequence of `plan.md` §2's "do not execute upstream JavaScript," the rendered `rust-lang.github.io/rustfmt/` site is intentionally **not** a fetch boundary (it requires JavaScript and yields only an empty HTML shell): it survives solely as rustfmt's human `entry_url`, and its only fetchable boundary is the approved raw Markdown — locked in by `rustfmt_rendered_js_site_is_not_a_fetch_boundary`. A resolved commit/branch is validated as a single, non-empty, slash-free path segment (doubled segments are refused); confirming it as a 40-character SHA is left to [010].
-- [ ] Implement book/command discovery, rustfmt Markdown ingestion, and Clippy lint-catalog extraction.
+- [x] Implement book/command discovery, rustfmt Markdown ingestion, and Clippy lint-catalog extraction. Recorded in `src/ingest/`: book/command discovery ([012]/#12, merged PR #85), the per-source book adapters ([015]–[023]/#15–#23, merged PRs #88–#96), the commit-pinned rustfmt static-Markdown adapter (`src/ingest/rustfmt.rs`, [022]/#22, merged PR #95), and the Clippy lint-catalog extractor (`src/ingest/clippy.rs`, [024]/#24, merged PR #97, connected to production sync by [155]/#155, merged PR #167).
 - [x] Extract semantic Markdown sections with preserved examples and original anchors. Recorded in `src/ingest/html.rs` (task `[014]`, issue #14): the `[013]` converter's DOM layer now groups a page's main content into heading-delimited `ArticleSection`s (original `id` anchor, breadcrumb heading path, and one content segment per element — a code example stays in the segment block that explains it). `src/ingest/section.rs` is the first consumer: it turns each `ArticleSection` into one or more `model::Section`s, attaching the original anchor to both the `SectionId` and the `canonical_url`, and splitting an oversized section at paragraph / code-block boundaries into continuations tagged `Continuation { part, parts }` (a single block that alone exceeds the bound is kept whole — never clipped). The default body bound is `16 KiB`, under the `32 KiB` response cap, and is configurable via `SplitConfig`. No new dependency: the stage reuses `scraper` via `ingest/html`.
-- [ ] Parse API checklist entries and validate their explanatory targets.
-- [ ] Implement manifests, hashes, atomic publication, rollback, status, and bundled fallback.
-- [ ] Preserve source/tooling release, channel, revision, stability, and unknown-compatibility metadata.
-- [ ] Review complete inventories and representative extracted sections for all eight sources.
+- [x] Parse API checklist entries and validate their explanatory targets. Recorded in `src/ingest/api_guidelines.rs` (task [016], issue #16, merged PR #89); checklist-page identity handling corrected by [148]/#148 (merged PR #160).
+- [x] Implement manifests, hashes, atomic publication, rollback, status, and bundled fallback. Recorded in the corpus pipeline (`src/ingest/pipeline.rs`, `src/ingest/bundle.rs`), `src/writer_lock.rs`, `src/status.rs`, and `data/bundled/` (tasks [025]–[031], issues #25–#31, merged PRs #98–#104); incomplete-coverage rejection added by [151]/#151 (merged PR #163) and complete live-snapshot publication by [184]/#184 (merged PR #186).
+- [x] Preserve source/tooling release, channel, revision, stability, and unknown-compatibility metadata. Recorded in `src/provenance.rs` and `src/model.rs` (task [008], issue #8, merged PR #81); real source hashes, freshness, and upstream provenance recorded during sync by [152]/#152 (merged PR #164) and surfaced through discovery by [174]/#174 (merged PR #182).
+- [x] Review complete inventories and representative extracted sections for all eight sources. Recorded by task [032], issue #32 (merged PR #105): `src/coverage.rs` and the `inspect` subcommand report per-collection coverage gaps and extraction-fidelity types over the loaded corpus; active-corpus (not fixture-only) inspection enforced by [153]/#153 (merged PR #165).
 
 Exit: all eight collections have validated coverage; command tables, lint explanations, and code examples survive extraction; failed updates leave the previous corpus usable; offline loading works.
 
 ### M3 — Implement search and section retrieval
 
-- [ ] Build the in-memory lexical index and exact guideline/command/lint lookup.
-- [ ] Build and validate the source-backed command catalog, including citations, compatibility qualifications, and effect notes.
-- [ ] Implement source filters, stable ranking, section reads, response bounds, and cursors.
-- [ ] Add a small hand-labeled retrieval evaluation set before tuning ranking.
+- [x] Build the in-memory lexical index and exact guideline/command/lint lookup. Recorded in `src/search.rs` (tasks [033]–[035], issues #33–#35, merged PRs #106–#108).
+- [x] Build and validate the source-backed command catalog, including citations, compatibility qualifications, and effect notes. Recorded in `src/commands.rs` and the catalog entries (tasks [039]–[044], issues #39–#44, merged PRs #112–#117); discovery and guidance unified on one resolvable snapshot catalog by [149]/#149 (merged PR #161) and required offline coverage shipped by [170]/#170 (merged PR #178).
+- [x] Implement source filters, stable ranking, section reads, response bounds, and cursors. Recorded in `src/search.rs`, `src/pagination.rs`, and `src/reads.rs` (tasks [035]–[038] and [047], issues #35–#38 and #47, merged PRs #108–#111 and #120); search cursors bound to the exact query by [171]/#171 (merged PR #179) and all error responses/user-controlled identifiers bounded under the 32 KiB cap by [154]/#154 (merged PR #166).
+- [x] Add a small hand-labeled retrieval evaluation set before tuning ranking. Recorded in `src/eval.rs` (task [045], issue #45, merged PR #118): a 45-case hand-labeled corpus with coverage and independence tests; the quality targets are met and gated over the shipped corpus by [046]/#46 (merged PR #119), [156]/#156 (merged PR #168), and the §11 recall gate of [173]/#173 (merged PRs #181 and #214).
 
 Exit: the retrieval acceptance cases below pass with correct citations and intact examples.
 
 ### M4 — Expose the MCP contract
 
-- [ ] Implement all five tools with typed schemas and documented errors.
-- [ ] Expose the catalog and section resources from the same corpus operations.
-- [ ] Test discovery, calls, pagination, invalid input, resource reads, EOF, and offline operation through a spawned stdio process.
-- [ ] Verify the negotiated protocol behavior against the chosen SDK and client.
+- [x] Implement all five tools with typed schemas and documented errors. Recorded in `src/mcp/` (`list_sources`, `search_docs`, `get_section`, `get_api_checklist`, `get_command_guidance`; tasks [048]–[053], issues #48–#53, merged PRs #121–#126).
+- [x] Expose the catalog and section resources from the same corpus operations. Recorded in `src/mcp/resources.rs` (tasks [054]–[055], issues #54–#55, merged PRs #127–#128); catalog resources made readable and paginable over stdio by [199]/#199 (merged PR #200).
+- [x] Test discovery, calls, pagination, invalid input, resource reads, EOF, and offline operation through a spawned stdio process. Recorded in `tests/stdio_mcp.rs`, `tests/stdio_api_checklist.rs`, `tests/stdio_lifecycle.rs`, and `tests/acceptance.rs` (tasks [057] and [060], issues #57 and #60, merged PRs #130 and #133).
+- [x] Verify the negotiated protocol behavior against the chosen SDK and client. Recorded in `docs/COMPATIBILITY.md`, `docs/CLIENTS.md`, and `tests/first_client.rs` (task [058], issue #58, merged PR #131); concurrent reads, cancellation, and clean shutdown verified by [059]/#59 (merged PR #132).
 
 Exit: an agent-compatible client completes the search-to-section workflow without direct filesystem access.
 
 ### M5 — Package and document
 
-- [ ] Add README setup, build/install, client configuration, update, offline, and troubleshooting instructions.
-- [ ] Add CI checks, distribution notices, and reproducible bundled-snapshot regeneration instructions.
-- [ ] Run end-to-end agent trials for library design, project implementation, and review, using command guidance and the agent's own terminal execution.
-- [ ] Record measured search latency, corpus size, and known retrieval limitations.
+- [x] Add README setup, build/install, client configuration, update, offline, and troubleshooting instructions. Recorded in `README.md`, `docs/CLIENTS.md`, and `docs/OPERATIONS.md` (tasks [063]–[065], issues #63–#65, merged PRs #135–#137); client/operations examples reconciled with the shipped corpus by [176]/#176 (merged PR #187).
+- [x] Add CI checks, distribution notices, and reproducible bundled-snapshot regeneration instructions. Recorded in `.github/workflows/validation.yml` (locked stable + MSRV Rust checks, added with the task-005 work in merged PR #78) and `.github/workflows/upstream-ingestion.yml` ([062]/#62, merged PR #134), `THIRD_PARTY_NOTICES.md` and `docs/DISTRIBUTION.md` ([066]–[067]/#66–#67, merged PRs #138–#139), and `docs/REGENERATION.md`. The `Protect main with PR validation` ruleset (id 26221921) is **active** on `main` with required status checks. Note: issue #61 was closed without its final acceptance-evidence comment; that record-consistency gap is tracked by open issue #211 and does not change the delivered workflow evidence.
+- [x] Run end-to-end agent trials for library design, project implementation, and review, using command guidance and the agent's own terminal execution. Recorded in `tests/trial_library_api_design.rs`, `tests/trial_project_implementation.rs`, `tests/trial_review.rs`, and `docs/trials/*.md` (tasks [068]–[070], issues #68–#70, merged PRs #140–#142).
+- [x] Record measured search latency, corpus size, and known retrieval limitations. Recorded in `docs/PERFORMANCE.md` and the MVP acceptance audit `docs/ACCEPTANCE.md` (tasks [071]–[072], issues #71–#72, merged PRs #143–#144); the guidance-latency extension landed with [175]/#175 (merged PR #183) and retrieval/performance acceptance over the shipped corpus ran via [156]/#156 (merged PR #168).
 
 Exit: a fresh installation can answer design/style and tooling queries offline, and an operator can refresh and inspect its corpus. An agent trial demonstrates retrieving command guidance, running relevant checks through terminal tools, and reporting actual outcomes.
 
@@ -373,7 +373,7 @@ cargo test --doc --locked
 
 Run the agreed feature configuration and an MSRV check in CI. Keep normal tests offline with local fixtures and temporary directories; upstream ingestion checks are explicit integration jobs rather than mandatory live-network unit tests. Apply the project's own documentation sources to its public APIs and use typed errors without panicking on external input.
 
-The initial [PR validation workflow](.github/workflows/validation.yml) runs these checks on stable and checks/tests the MSRV declared in `Cargo.toml`, with the current default feature configuration. See [CI and merge-protection setup](docs/CI.md) for the required `PR validation` check and remaining task [061] acceptance dependencies; the M5 CI checkbox remains open pending that evidence.
+The initial [PR validation workflow](.github/workflows/validation.yml) runs these checks on stable and checks/tests the MSRV declared in `Cargo.toml`, with the current default feature configuration. See [CI and merge-protection setup](docs/CI.md) for the required `PR validation` check. These checks are enforced on `main` by the active `Protect main with PR validation` ruleset (id 26221921), and the last run on `main` at the time of this reconciliation (head `edf336a`) passed. The five-tool/resource stdio suite from task [057] is merged (PR #130) and passing as part of the locked test suite; issue [#61](https://github.com/ThiagoEvoa/rust-mcp/issues/61) is closed, with its final acceptance-evidence comment tracked under open issue [#211](https://github.com/ThiagoEvoa/rust-mcp/issues/211).
 
 ## 12. Remaining choices and future scope
 
