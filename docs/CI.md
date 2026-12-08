@@ -92,16 +92,24 @@ Check names and enforcement behavior are documented in GitHub's
 [ruleset setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository),
 and [required-check troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 
-## Scope and remaining acceptance work
+## Scope and acceptance status
 
-This implements the workflow portion of
-[#61](https://github.com/ThiagoEvoa/rust-mcp/issues/61) early at the user's request.
-It runs the tests available in the checked-out revision, including the current
-CLI and spawned stdio lifecycle checks. It does not establish acceptance for the
-five completed tools/resources: that integration suite is still tracked in
-[#57](https://github.com/ThiagoEvoa/rust-mcp/issues/57), a prerequisite for full
-acceptance of #61. The M5 CI deliverable remains open until its dependencies,
-GitHub-hosted checks, and required review/integration have evidence.
+This workflow started as the workflow portion of
+[#61](https://github.com/ThiagoEvoa/rust-mcp/issues/61) at the user's request;
+both #61 and its integration-suite dependency
+[#57](https://github.com/ThiagoEvoa/rust-mcp/issues/57) are now **closed**.
+The five-tool/resource suite that #57 tracked was merged in
+[PR #130](https://github.com/ThiagoEvoa/rust-mcp/pull/130) and lives in
+`tests/stdio_mcp.rs`, `tests/stdio_api_checklist.rs`, and
+`tests/acceptance.rs`; it runs as part of the locked workspace tests in the
+`Rust stable` and `Rust MSRV` jobs above. Enforcement is in place: the
+`Protect main with PR validation` branch ruleset (id 26221921) is **active** on
+`main` and requires the `PR validation` check, and the most recent run on
+`main` (head `edf336a`, 2026-12-08) passed. The only open follow-up is
+[#211](https://github.com/ThiagoEvoa/rust-mcp/issues/211), which records that
+#61 was closed without its final evidence comment — a record-consistency gap,
+not a functional one; the underlying deliverable (CI configured, enforced, and
+green on `main`) is complete.
 
 The review skill's Standards and Spec assessments still require code review and
 requirements-based tests. This workflow supplies executable validation evidence;
