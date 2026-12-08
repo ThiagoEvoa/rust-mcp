@@ -66,9 +66,10 @@ use std::sync::Arc;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, ErrorCode, Implementation, ListResourcesResult,
-        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, RequestId, ResourceContents, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, Implementation,
+        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, RequestId, ResourceContents, ServerCapabilities,
+        ServerConfig,
     },
     service::{RequestContext, RunningService},
 };
@@ -578,6 +579,123 @@ fn bounded_map<E: protocol_error::ProtocolError>(
     protocol_error::bound_error(protocol_error::map(error, version), id_wire_bytes)
 }
 
+/// The exact fixed bytes the JSON-RPC response envelope contributes to every
+/// successful `tools/call` frame, beyond the echoed request `id` and the
+/// serialized `result` object (issue #209).
+///
+/// The rmcp stdio codec (`JsonRpcMessageCodec`) writes each frame with
+/// `serde_json::to_writer` (compact serialization) plus a trailing newline, so
+/// a success frame is `{"jsonrpc":"2.0","id":<id>,"result":<result>}\n`.
+/// The invariant parts around the two variable pieces are constants:
+/// `{"jsonrpc":"2.0","id":` (22 bytes) + `,"result":` (10 bytes) + `}`
+/// (1 byte) + the framing newline (1 byte) = 34 bytes. The spawned-stdio
+/// regression (`tests/stdio_mcp.rs`, issue #209) pins this identity against
+/// the real wire frame, so an SDK serialization change fails a check instead
+/// of silently under-counting the cap.
+const SUCCESS_FRAME_ENVELOPE_BYTES: usize = 22 + 10 + 1 + 1;
+
+/// The issue #209 success-frame gate: measure the **complete** serialized
+/// success frame — the echoed request id, the serialized `result` object with
+/// *both* content representations (the text blocks and the
+/// `structuredContent` payload, with their exact JSON escaping), and the
+/// envelope plus stdio framing — and refuse to publish a frame that would
+/// exceed the [`MAX_RESPONSE_BYTES`](crate::pagination::MAX_RESPONSE_BYTES)
+/// cap.
+///
+/// The per-tool `result()` seams bound each rendered form separately, but the
+/// wire frame carries both forms plus the envelope and the id in one frame —
+/// the accounting the issue reports (a `rustfmt` guidance reply measuring
+/// 34,487 wire bytes with a long string id while each form individually fit).
+/// This gate runs once, at the dispatch seam, over the assembled result, so
+/// every successful tool reply is bounded by one complete measurement.
+///
+/// When a permitted request cannot produce a complete page within the
+/// available budget, the frame is refused with a bounded, actionable
+/// `INTERNAL_ERROR` (the same class the catalog page-budget rejection uses):
+/// the message names the tool, the measured frame size, and the retry
+/// guidance (a smaller page `limit`, and a shorter or numeric request id when
+/// a long string id consumes the budget). The refusal preserves request-id
+/// correlation and leaves continuation cursors valid — no example is silently
+/// truncated and no guidance is fabricated; the client re-requests a smaller
+/// complete page.
+///
+/// `id_wire_bytes` is the exact serialized size of the echoed request id (the
+/// same accounting as the error paths, issue #205); the refusal itself goes
+/// through [`protocol_error::bound_error`], so the error frame stays under the
+/// cap even for a long or escape-dense string id.
+///
+/// `version` is the negotiated protocol version: the SDK strips the
+/// `resultType: "complete"` discriminator from every result it answers to a
+/// peer older than `2026-07-28` (`strip_result_type_for_legacy_peer`), after
+/// this handler returns, so the gate mirrors that strip before measuring —
+/// measuring the pre-strip value would over-count the frame by the
+/// discriminator's 24 wire bytes for legacy peers. An unknown / absent
+/// version (the offline surface) measures the un-stripped value, the
+/// conservative worst case.
+fn bound_success_result(
+    result: &CallToolResult,
+    tool: &str,
+    version: Option<&rmcp::model::ProtocolVersion>,
+    id_wire_bytes: usize,
+) -> Result<(), ErrorData> {
+    // Mirror the SDK's legacy-peer strip so the measurement matches the value
+    // the codec will actually serialize (`CallToolResult::success` sets the
+    // `COMPLETE` discriminator; older peers never see it on the wire).
+    let mut wire = result.clone();
+    if version.is_some_and(|v| *v < rmcp::model::ProtocolVersion::V_2026_07_28)
+        && wire
+            .result_type
+            .as_ref()
+            .is_some_and(rmcp::model::ResultType::is_complete)
+    {
+        wire.result_type = None;
+    }
+    // Measure the `result` object exactly as the codec will serialize it: the
+    // same `serde_json` compact serialization of the same value. A
+    // serialization failure is reported conservatively (the frame is refused)
+    // rather than under-counting, matching `request_id_wire_bytes`.
+    let result_wire = match serde_json::to_string(&wire) {
+        Ok(text) => text.len(),
+        Err(error) => {
+            return Err(protocol_error::bound_error(
+                ErrorData::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("the '{tool}' result could not be serialized: {error}"),
+                    None,
+                ),
+                id_wire_bytes,
+            ));
+        }
+    };
+    let frame = SUCCESS_FRAME_ENVELOPE_BYTES
+        .saturating_add(id_wire_bytes)
+        .saturating_add(result_wire);
+    if frame <= crate::pagination::MAX_RESPONSE_BYTES {
+        return Ok(());
+    }
+    // The message is fixed by construction (it echoes no user input beyond the
+    // tool name drawn from the dispatch match), and the final accounting still
+    // runs through `bound_error` so even the refusal frame stays bounded.
+    Err(protocol_error::bound_error(
+        ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            format!(
+                "the '{tool}' reply ({frame} bytes, including the {id_wire_bytes}-byte \
+                 request id) exceeds the {}-byte response cap; retry with a smaller \
+                 page limit, and if the request id is a long string, retry with a \
+                 shorter or numeric request id",
+                crate::pagination::MAX_RESPONSE_BYTES
+            ),
+            Some(serde_json::json!({
+                "tool": tool,
+                "bytes": frame,
+                "limit": crate::pagination::MAX_RESPONSE_BYTES,
+            })),
+        ),
+        id_wire_bytes,
+    ))
+}
+
 impl DocsServer {
     /// Dispatch a `call_tool` request by tool name. Deserializes the request
     /// arguments into the tool's typed request struct, runs the module, and
@@ -596,8 +714,12 @@ impl DocsServer {
     /// `id_wire_bytes` is the exact serialized size of the echoed request id
     /// (issue #205): it feeds the frame-floor gate at the top and the
     /// id-aware error accounting at every rejection site, so no response frame
-    /// this seam produces can exceed the cap. Offline / unit-test callers pass
-    /// `0`, reproducing the pre-#205 accounting.
+    /// this seam produces can exceed the cap. issue #209 adds the
+    /// success-frame gate ([`bound_success_result`]) at the bottom: the
+    /// assembled successful result is measured as one complete serialized
+    /// frame — both content representations, the echoed id, the envelope, and
+    /// the stdio framing — before it is published. Offline / unit-test callers
+    /// pass `0`, reproducing the pre-#205 accounting.
     pub(crate) async fn dispatch_call(
         &self,
         request: CallToolRequestParams,
@@ -722,6 +844,12 @@ impl DocsServer {
                 ));
             }
         };
+        // issue #209: the success-frame gate — measure the COMPLETE serialized
+        // frame (both content representations, the JSON escaping, the echoed id,
+        // the envelope, and the stdio framing) before publishing it, so no
+        // successful tool reply can exceed the 32 KiB cap whatever the payload
+        // or request id.
+        bound_success_result(&result, request.name.as_ref(), version, id_wire_bytes)?;
         Ok(result.into())
     }
 
@@ -1456,18 +1584,59 @@ mod tests {
             .expect_err("the measured huge id is refused too");
         assert_eq!(err.message, super::FRAME_FLOOR_REFUSAL);
 
-        // One byte under the boundary still serves: the refusal is specific to
-        // the id size, not a blanket failure of the surface.
+        // issue #209: passing the frame floor no longer guarantees a
+        // *successful* tool reply. The floor is sized for the smallest bounded
+        // catalog reply (the metadata-only page), while a tool's complete
+        // frame — envelope + echoed id + serialized result with both content
+        // representations — must fit on its own. At the exact boundary the
+        // `list_sources` frame (34 + 28,416 + its ~5.9 KiB result) runs over
+        // the cap, so the success-frame gate refuses it with a bounded
+        // INTERNAL_ERROR instead of publishing an over-cap success; the
+        // refusal itself stays bounded under the boundary id.
+        let boundary = MAX_RESPONSE_BYTES - FRAME_FLOOR_BYTES;
+        let refused = server
+            .dispatch_call(CallToolRequestParams::new("list_sources"), None, boundary)
+            .await
+            .expect_err("the boundary id cannot fit the complete list_sources frame");
+        assert_eq!(
+            refused.code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "the success-frame refusal is a bounded INTERNAL_ERROR"
+        );
+        let refusal_wire = super::SUCCESS_FRAME_ENVELOPE_BYTES
+            + boundary
+            + serde_json::to_string(&refused)
+                .expect("the refusal serializes")
+                .len();
+        assert!(
+            refusal_wire <= MAX_RESPONSE_BYTES,
+            "the refusal frame stays bounded under the boundary id"
+        );
+
+        // An id that leaves the complete frame's room still serves: the
+        // refusal is specific to the frame budget, not a blanket failure of
+        // the surface. Derive the serving id from the measured result size so
+        // the assertion tracks the snapshot rather than a frozen constant.
+        let small = server
+            .dispatch_call(CallToolRequestParams::new("list_sources"), None, 1)
+            .await
+            .expect("a small id serves the catalog");
+        let served = match small {
+            rmcp::model::CallToolResponse::Complete(result) => result,
+            other => panic!("unexpected tool response variant: {other:?}"),
+        };
+        let result_wire = serde_json::to_string(&served)
+            .expect("the served result serializes")
+            .len();
+        let serving = MAX_RESPONSE_BYTES
+            .saturating_sub(super::SUCCESS_FRAME_ENVELOPE_BYTES)
+            .saturating_sub(result_wire);
         let ok = server
-            .dispatch_call(
-                CallToolRequestParams::new("list_sources"),
-                None,
-                MAX_RESPONSE_BYTES - FRAME_FLOOR_BYTES,
-            )
+            .dispatch_call(CallToolRequestParams::new("list_sources"), None, serving)
             .await;
         assert!(
             ok.is_ok(),
-            "an id at the exact boundary still serves the catalog"
+            "an id leaving the complete frame's room still serves the catalog"
         );
     }
 
@@ -1748,5 +1917,123 @@ mod tests {
             }
             other => panic!("{ctx}: expected a completed resource read, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // issue #209: the success-frame gate bounds the COMPLETE serialized reply.
+    // -----------------------------------------------------------------------
+
+    /// Build a `CallToolResult` whose serialized form is exactly `target` bytes:
+    /// a text block plus a `structuredContent` string padded to the exact size
+    /// (every pad character is one wire byte).
+    fn padded_result(target: usize) -> CallToolResult {
+        let mut call = CallToolResult::success(vec![rmcp::model::ContentBlock::text("x")]);
+        call.structured_content = Some(Value::String(String::new()));
+        let base = serde_json::to_string(&call).expect("the base result serializes");
+        let pad = target.saturating_sub(base.len());
+        call.structured_content = Some(Value::String("y".repeat(pad)));
+        let measured = serde_json::to_string(&call).expect("the padded result serializes");
+        assert_eq!(
+            measured.len(),
+            target,
+            "the test harness must produce an exactly-sized result"
+        );
+        call
+    }
+
+    /// The gate admits a result whose complete frame — envelope + echoed id +
+    /// serialized result with both content representations — fits the cap, and
+    /// refuses (with a bounded error) one that does not. The legacy-peer
+    /// measurement mirrors the SDK's `resultType` strip: a frame landing exactly
+    /// on the cap passes for a legacy peer, while the same result is refused
+    /// for a `2026-07-28` peer (which keeps the discriminator) and for the
+    /// unknown-version offline surface (the conservative worst case).
+    #[test]
+    fn success_frame_gate_admits_and_refuses_at_the_cap() {
+        let envelope = super::SUCCESS_FRAME_ENVELOPE_BYTES;
+        let cap = crate::pagination::MAX_RESPONSE_BYTES;
+
+        // A small result with a small id fits comfortably.
+        let small = CallToolResult::success(vec![rmcp::model::ContentBlock::text("hello")]);
+        assert!(
+            super::bound_success_result(&small, "test_tool", None, 1).is_ok(),
+            "a small reply must pass the gate"
+        );
+
+        // A result sized so the legacy-peer frame (which strips the 24-byte
+        // `"resultType":"complete",` discriminator) lands exactly on the cap;
+        // the same result for a `2026-07-28` peer keeps the discriminator and
+        // runs 24 bytes over.
+        let discriminator = {
+            let stripped = {
+                let mut probe = CallToolResult::success(vec![rmcp::model::ContentBlock::text("x")]);
+                probe.result_type = None;
+                serde_json::to_string(&probe)
+                    .expect("the probe serializes")
+                    .len()
+            };
+            let unstripped = serde_json::to_string(&CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("x"),
+            ]))
+            .expect("the probe serializes")
+            .len();
+            unstripped - stripped
+        };
+        assert_eq!(discriminator, 24, "the discriminator is the size it claims");
+        let legacy_target = cap
+            .saturating_sub(envelope + 1)
+            .saturating_add(discriminator);
+        let exact = padded_result(legacy_target);
+        assert!(
+            super::bound_success_result(
+                &exact,
+                "test_tool",
+                Some(&ProtocolVersion::V_2025_11_25),
+                1
+            )
+            .is_ok(),
+            "a frame of exactly the cap must pass for a legacy peer"
+        );
+        let over = super::bound_success_result(
+            &exact,
+            "test_tool",
+            Some(&ProtocolVersion::V_2026_07_28),
+            1,
+        )
+        .expect_err("the 24-byte discriminator pushes this frame over the cap");
+        assert_eq!(over.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            serde_json::to_string(&over)
+                .expect("the refusal serializes")
+                .len()
+                < cap,
+            "the refusal itself stays bounded"
+        );
+        assert!(
+            super::bound_success_result(&exact, "test_tool", None, 1).is_err(),
+            "the offline surface measures the conservative un-stripped frame"
+        );
+
+        // An echoed id that still clears the #205 frame floor (its wire bytes
+        // plus the catalog floor fit the cap) but leaves too little room for
+        // this payload refuses the frame; the refusal's own frame stays bounded
+        // under the echoed id.
+        let id_wire = 28_000;
+        assert!(
+            id_wire + crate::mcp::resources::FRAME_FLOOR_BYTES <= cap,
+            "the test id must clear the frame-floor gate so this exercises the \
+             payload side of the accounting"
+        );
+        let refusal = super::bound_success_result(&exact, "test_tool", None, id_wire)
+            .expect_err("the id leaves no room for the payload");
+        assert_eq!(refusal.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            serde_json::to_string(&refusal)
+                .expect("the refusal serializes")
+                .len()
+                .saturating_add(id_wire)
+                <= cap,
+            "the refusal frame stays bounded under the echoed id"
+        );
     }
 }
