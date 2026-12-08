@@ -33,7 +33,7 @@ Copy and paste each line below into that window, pressing **Enter** after each:
 
 ```sh
 rustup update stable
-cargo +stable install --locked --git https://github.com/ThiagoEvoa/rust-mcp --tag v0.1.0 rust-docs-mcp
+cargo +stable install --locked --git https://github.com/ThiagoEvoa/rust-mcp --tag v0.1.1 rust-docs-mcp
 rust-docs-mcp --version
 ```
 
@@ -72,10 +72,10 @@ is needed.
 ## Update
 
 Find the version you want on the [GitHub releases page](https://github.com/ThiagoEvoa/rust-mcp/releases).
-Replace `v0.1.0` below with that release's tag:
+Replace `v0.1.1` below with that release's tag:
 
 ```sh
-cargo +stable install --locked --git https://github.com/ThiagoEvoa/rust-mcp --tag v0.1.0 --force rust-docs-mcp
+cargo +stable install --locked --git https://github.com/ThiagoEvoa/rust-mcp --tag v0.1.1 --force rust-docs-mcp
 rust-docs-mcp --version
 ```
 
